@@ -190,8 +190,9 @@ To remove a row, click its row number or any field in it, then press
 
 Every standard sentence with a UTC time field (GGA, RMC, GLL, GNS, ZDA, GBS,
 BWC, TLL) sends the PC's current UTC time. RMC also gets the date; ZDA gets
-day, month, year and the PC's local time-zone offset (local minus UTC, e.g.
-`-05,00` for US Eastern Standard Time). Untick **Use computer clock** on the
+day, month, year and the PC's time zone, using the IEC 61162-1 sign
+convention: the value added to local time to obtain UTC (e.g. `05,00` for US
+Eastern Standard Time, `08,00` for Pacific, `-05,30` for India). Untick **Use computer clock** on the
 Fields tab to send the typed values instead. Custom sentences are sent
 exactly as written.
 

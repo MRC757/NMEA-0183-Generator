@@ -39,17 +39,40 @@ def test_rmc_date():
     assert out["date"] == "070326"
 
 
-def test_zda_date_and_zone():
+# IEC 61162-1: local zone = value added to local time to obtain UTC,
+# i.e. UTC minus local (positive in the Americas, negative east of Greenwich).
+
+def test_zda_date_and_zone_eastern_us():
     out = apply_system_time("ZDA", _defaults("ZDA"), now=NOW,
                             local_offset=timedelta(hours=-5))
     assert (out["day"], out["month"], out["year"]) == ("07", "03", "2026")
-    assert (out["local_tz_hr"], out["local_tz_min"]) == ("-05", "00")
+    assert (out["local_tz_hr"], out["local_tz_min"]) == ("05", "00")
 
 
-def test_zda_half_hour_zone():
+def test_zda_zone_pacific_us():
+    out = apply_system_time("ZDA", _defaults("ZDA"), now=NOW,
+                            local_offset=timedelta(hours=-8))
+    assert (out["local_tz_hr"], out["local_tz_min"]) == ("08", "00")
+
+
+def test_zda_half_hour_zone_east_longitude():
     out = apply_system_time("ZDA", _defaults("ZDA"), now=NOW,
                             local_offset=timedelta(hours=5, minutes=30))
-    assert (out["local_tz_hr"], out["local_tz_min"]) == ("05", "30")
+    assert (out["local_tz_hr"], out["local_tz_min"]) == ("-05", "30")
+
+
+@pytest.mark.parametrize("sid", ["GGA", "GLL", "RMC", "ZDA"])
+@pytest.mark.parametrize("hours", [-8, -5, 0, 5.5])
+def test_utc_time_independent_of_pc_time_zone(sid, hours):
+    out = apply_system_time(sid, _defaults(sid), now=NOW,
+                            local_offset=timedelta(hours=hours))
+    assert out["utc_time"] == "140509.87"
+
+
+def test_zda_zone_utc():
+    out = apply_system_time("ZDA", _defaults("ZDA"), now=NOW,
+                            local_offset=timedelta(0))
+    assert (out["local_tz_hr"], out["local_tz_min"]) == ("00", "00")
 
 
 def test_non_utc_now_is_converted():

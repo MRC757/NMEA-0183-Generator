@@ -6,7 +6,8 @@ Any standard sentence with a ``utc_time`` field gets the current UTC time.
 Date-bearing fields are filled too:
     RMC  ``date``                       -> ddmmyy
     ZDA  ``day`` / ``month`` / ``year``  -> dd / mm / yyyy
-    ZDA  ``local_tz_hr`` / ``local_tz_min`` -> computer's local UTC offset
+    ZDA  ``local_tz_hr`` / ``local_tz_min`` -> computer's time zone, using the
+         IEC 61162-1 sign (UTC minus local: EST -> 05,00)
 """
 
 from datetime import datetime, timedelta, timezone
@@ -55,10 +56,13 @@ def apply_system_time(
         out["day"] = f"{utc:%d}"
         out["month"] = f"{utc:%m}"
         out["year"] = f"{utc:%Y}"
-        # Local zone = local time minus UTC (e.g. EST -> -05, 00)
+        # IEC 61162-1: local zone is the value *added to local time to obtain
+        # UTC*, so it is UTC minus local time: positive for the Americas
+        # (EST -> 05,00), negative for East longitudes (IST -> -05,30).
+        # The minutes field takes the sign of the hours field.
         if local_offset is None:
             local_offset = utc.astimezone().utcoffset() or timedelta(0)
-        total_min = int(local_offset.total_seconds() // 60)
+        total_min = -int(local_offset.total_seconds() // 60)
         sign = "-" if total_min < 0 else ""
         hours, minutes = divmod(abs(total_min), 60)
         out["local_tz_hr"] = f"{sign}{hours:02d}"
