@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView, QLabel, QComboBox, QSpinBox,
     QLineEdit, QCheckBox, QMessageBox, QAbstractItemView
 )
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QItemSelectionModel
 from PySide6.QtGui import QColor
 
 from config.app_config import AppConfig, ComPortConfig, UdpEndpointConfig
@@ -156,8 +156,25 @@ class ConnectionsTab(QWidget):
             if table is not None:
                 row = self._row_of(table, obj)
                 if row >= 0:
-                    table.selectRow(row)
+                    self._highlight_row(table, row)
         return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _highlight_row(table: QTableWidget, row: int) -> None:
+        """Select a row WITHOUT changing the current cell.
+
+        table.selectRow() moves the current index to column 0, and Qt then
+        gives keyboard focus to that cell's widget (the Enabled checkbox),
+        stealing focus from the field the user just clicked.
+        """
+        model = table.selectionModel()
+        if model is None:
+            return
+        model.select(
+            table.model().index(row, 0),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
 
     @staticmethod
     def _row_of(table: QTableWidget, widget: QWidget) -> int:
@@ -199,7 +216,7 @@ class ConnectionsTab(QWidget):
 
     def _add_com_port(self) -> None:
         self._add_com_row(ComPortConfig())
-        self._com_table.selectRow(self._com_table.rowCount() - 1)
+        self._highlight_row(self._com_table, self._com_table.rowCount() - 1)
         self._mark_pending()
 
     def _add_com_row(self, cp: ComPortConfig) -> None:
@@ -297,7 +314,7 @@ class ConnectionsTab(QWidget):
 
     def _add_udp_endpoint(self) -> None:
         self._add_udp_row(UdpEndpointConfig())
-        self._udp_table.selectRow(self._udp_table.rowCount() - 1)
+        self._highlight_row(self._udp_table, self._udp_table.rowCount() - 1)
         self._mark_pending()
 
     def _add_udp_row(self, udp: UdpEndpointConfig) -> None:
