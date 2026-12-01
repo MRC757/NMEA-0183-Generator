@@ -29,6 +29,7 @@ Output follows the **NMEA 0183 version 2.3** sentence layouts (see
 | **Dark mode** | Full Fusion dark palette |
 | **System tray** | Optional: the close button can keep the app running in the tray (View → Minimize to Tray on Close). Double-click the tray icon to restore |
 | **Configuration files** | File → Open / Save / Save As / Open Recent; save setups anywhere and switch between them. The last-used file reopens at launch (default: `%USERPROFILE%\.nmea_tool\nmea_tool_config.json`) |
+| **Ship simulator on a map** | Built-in North America map with major rivers (no download). Click to lay waypoints; a simulated ship sails them with realistic turns and drives position, heading, speed and depth sentences |
 | **Computer clock time** | GGA, RMC, GLL, ZDA and other time-bearing sentences take UTC time/date from the PC clock (per-sentence toggle on the Fields tab) |
 | **Zero end-user install** | Portable folder built with PyInstaller — unzip and run |
 
@@ -58,6 +59,8 @@ nmea_tool/
 │   ├── nmea_parser.py               Encode / decode / checksum (zero deps)
 │   ├── nmea_sentences.py            Full standard sentence + field definitions
 │   ├── nmea_time.py                 Fills time/date fields from the PC clock
+│   ├── ship_sim.py                  Simulated ship: route following, turns, NMEA fields
+│   ├── map_data.py                  Bundled map file format, Mercator projection, loader
 │   ├── com_port_manager.py          Multi-port COM I/O (pyserial + threading)
 │   ├── udp_manager.py               Multi-endpoint UDP I/O (socket + threading)
 │   └── scheduler.py                 Per-sentence rate scheduler (5ms tick)
@@ -66,10 +69,13 @@ nmea_tool/
 │   ├── main_window.py               Tabbed window, menu, system tray
 │   ├── dialogs/
 │   │   └── custom_sentence_editor.py   Custom / proprietary sentence builder
+│   ├── widgets/
+│   │   └── map_view.py              Zoomable map, waypoints, ship symbol
 │   └── tabs/
 │       ├── connections_tab.py       COM port + UDP endpoint configuration
 │       ├── sentences_tab.py         Enable sentences, set rates, route outputs
 │       ├── fields_tab.py            Edit field values, custom templates
+│       ├── map_tab.py               Map, route editing, ship controls
 │       └── monitor_tab.py           Live colour-coded NMEA monitor
 │
 ├── utils/
@@ -78,12 +84,18 @@ nmea_tool/
 ├── nmea_tool.spec                   PyInstaller build definition
 ├── version_info.txt                 Windows EXE version resource
 │
-├── resources/                       Icons and assets (add app.ico here)
+├── resources/
+│   └── map/north_america.bin        Bundled base map (built from Natural Earth)
+│
+├── tools/
+│   └── build_map_data.py            Developer tool that rebuilds the bundled map
 │
 └── tests/
     ├── run_editor_standalone.py     Launch Custom Sentence Editor without full app
     ├── test_nmea_parser.py          Unit tests — parser, checksum, build/parse
     ├── test_clock_and_config.py     Unit tests — PC clock fields, config files
+    ├── test_ship_sim.py             Unit tests — ship navigation, turns, NMEA fields
+    ├── test_connections_tab.py      UI tests — connection table editing
     └── test_custom_sentence_editor.py  Unit tests — editor dialog logic
 ```
 
@@ -196,6 +208,49 @@ Eastern Standard Time, `08,00` for Pacific, `-05,30` for India). Untick **Use co
 Fields tab to send the typed values instead. Custom sentences are sent
 exactly as written.
 
+### Map tab and ship simulator
+
+The **🗺 Map** tab shows North America (Canada, the US, Mexico, Central
+America and the Caribbean) with coastlines, lakes, major rivers and borders.
+The map is part of the program: nothing is downloaded. Smaller rivers
+appear as you zoom in.
+
+| Action | How |
+|---|---|
+| Add a waypoint | Click the map (waypoints are added to the end of the route) |
+| Move a waypoint | Drag it, or edit its latitude/longitude in the Waypoints list |
+| Delete / insert | Right-click a waypoint, or use **− Delete selected** / **Clear all** |
+| Pan / zoom | Drag the map / scroll wheel; **Whole map** and **Center on ship** buttons |
+
+Ship controls:
+
+- **▶ Start / ⏸ Pause / ⟲ Reset**: the ship starts on waypoint 1 and sails
+  the route. Reset returns it to waypoint 1.
+- **Speed** (knots): the ship accelerates or slows to it smoothly.
+- **Water depth** (metres, with feet and fathoms shown): one global value,
+  changed with the spin box or the **−1 / +1** buttons and applied immediately.
+- **End of route**: **Reverse** (default) sails back along the route; Loop
+  returns to waypoint 1; Stop halts at the last waypoint.
+- **Max rate of turn**: turns are realistic. The ship turns at up to this
+  rate, starts each turn before the waypoint (wheel-over), and settles
+  back onto the next leg. Large ships: 20-40 °/min, small craft: 120+ °/min.
+
+Heading and position are calculated from the route: legs are rhumb lines
+(constant bearing), drawn as straight lines on the map, and course over
+ground equals heading (no current or leeway).
+
+**📡 Send ship data…** turns on GGA, RMC, VTG, HDT, ROT, DPT and ZDA at 1 Hz,
+routed to every configured output, with position, heading, speed and depth
+taken from the ship and time from the PC clock. To have any other supported
+sentence follow the ship, tick **Driven by ship simulator** on the Fields tab
+(GGA, GLL, GNS, RMC, VTG, HDT, VHW, ROT, DPT, DBT, DBS, DBK). The ship's
+fields are then greyed out there.
+
+The route, speed, depth, end-of-route choice, turn rate and map view are
+saved in the configuration file. The map is drawn from Natural Earth data
+(public domain) at continent scale. It is **not for navigation** and is
+not detailed enough for harbours.
+
 ### Close button and system tray
 
 **View → Minimize to Tray on Close** (on by default) makes the window close
@@ -299,8 +354,10 @@ Main thread (Qt event loop)
     │       │       └── [thread per COM port]  reads/writes serial
     │       ├── UdpManager
     │       │       └── [thread per UDP endpoint]  recvfrom loop
-    │       └── Scheduler
-    │               └── [one background thread]  5ms tick, fires sentences
+    │       ├── Scheduler
+    │       │       └── [one background thread]  5ms tick, fires sentences
+    │       └── ShipSimulator
+    │               └── stepped by a 10 Hz QTimer on the main thread
     │
     └── UI (MainWindow, tabs, dialogs)
             Receives data via Qt signals — always on the main thread
@@ -319,6 +376,10 @@ Rules that keep the threads from interfering:
   `NmeaSentenceConfig` objects while the UI edits them. UI code assigns a new
   dict (`cfg.fields = {**cfg.fields, name: value}`) rather than editing in
   place, and `NmeaEngine.build_raw()` reads each attribute once.
+- **The ship publishes immutable snapshots.** `ShipSimulator.step()` runs on
+  the main thread and replaces `simulator.state` with a new frozen
+  `ShipState`; the scheduler thread only reads that reference when building
+  ship-driven sentences, so it never sees a half-updated position.
 - **Worker callbacks reach the UI through signals.** E.g. baud-rate detection
   emits `ConnectionsTab._baud_detected`, which Qt delivers on the UI thread.
   Don't use `QTimer.singleShot` from a plain Python thread — it has no Qt
@@ -344,7 +405,8 @@ User configures sentence in SentencesTab + FieldsTab
     → NmeaSentenceConfig stored in AppConfig.sentences
     → ScheduledSentence registered with Scheduler
     → Scheduler fires at rate_hz
-    → build_fn() → NmeaEngine.build_raw(): fills clock fields (nmea_time),
+    → build_fn() → NmeaEngine.build_raw(): fills ship fields (ship_sim,
+      if "Driven by ship simulator"), then clock fields (nmea_time),
       then nmea_parser.build_sentence() or build_custom_sentence()
     → NmeaEngine._dispatch() routes to ComPortManager.send() or UdpManager.send()
     → sentence_sent signal → MonitorTab.on_sentence_sent()
@@ -360,11 +422,30 @@ Configuration As...** to keep setups anywhere else. Files are human-readable
 JSON, and settings a file doesn't contain fall back to defaults, so older
 files still open.
 
+The `ship_sim` section holds the Map tab route (waypoints), speed, depth,
+end-of-route action, turn rate and map view.
+
 `%USERPROFILE%\.nmea_tool\app_state.json` remembers the last-used file, the
 recent-files list and the close-to-tray preference.
 
 To reset to defaults, delete those two files or use:
 `Ctrl+Shift+B` → **🗑 Clear Config File**
+
+---
+
+## Rebuilding the Map
+
+`resources/map/north_america.bin` is committed, so normal builds don't need
+this. To regenerate it (for example with a different area or detail), download
+the Natural Earth GeoJSON layers listed at the top of
+`tools/build_map_data.py`, then run:
+
+```bat
+python tools/build_map_data.py <folder-with-geojson>
+```
+
+Natural Earth (naturalearthdata.com) is public domain; no attribution is
+required, but it's credited in the app.
 
 ---
 

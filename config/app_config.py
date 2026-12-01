@@ -74,6 +74,7 @@ class NmeaSentenceConfig:
     is_custom: bool = False       # True = user-defined non-standard sentence
     custom_template: str = ""     # Raw template string for custom sentences
     use_system_time: bool = True  # Fill time/date fields from the computer clock
+    use_ship_sim: bool = False    # Fill position/heading/speed/depth from the Map tab ship
 
     @property
     def scheduler_key(self) -> str:
@@ -91,12 +92,27 @@ class MonitorFilterConfig:
 
 
 @dataclass
+class ShipSimConfig:
+    """Simulated ship on the Map tab. Waypoints are {"lat": .., "lon": ..}."""
+    waypoints: List[Dict[str, float]] = field(default_factory=list)
+    speed_kn: float = 10.0
+    depth_m: float = 20.0            # Global water depth reported by depth sentences
+    end_action: str = "reverse"      # reverse | loop | stop
+    turn_rate_dpm: float = 60.0      # Maximum rate of turn, degrees per minute
+    # Map view (restored when the file is opened; not counted as a change)
+    map_center_lat: float = 39.0
+    map_center_lon: float = -96.0
+    map_zoom: float = 0.0            # 0 = fit the whole map
+
+
+@dataclass
 class AppConfig:
     theme: str = "light"          # "light" or "dark"
     com_ports: List[ComPortConfig] = field(default_factory=list)
     udp_endpoints: List[UdpEndpointConfig] = field(default_factory=list)
     sentences: List[NmeaSentenceConfig] = field(default_factory=list)
     monitor: MonitorFilterConfig = field(default_factory=MonitorFilterConfig)
+    ship_sim: ShipSimConfig = field(default_factory=ShipSimConfig)
     window_width: int = 1200
     window_height: int = 800
     window_x: int = 100
@@ -149,6 +165,13 @@ class AppConfig:
         ]
         mon = data.get("monitor", {})
         config.monitor = _build(MonitorFilterConfig, mon) if mon else MonitorFilterConfig()
+        sim = data.get("ship_sim", {})
+        config.ship_sim = _build(ShipSimConfig, sim) if isinstance(sim, dict) else ShipSimConfig()
+        config.ship_sim.waypoints = [
+            {"lat": float(w["lat"]), "lon": float(w["lon"])}
+            for w in config.ship_sim.waypoints
+            if isinstance(w, dict) and "lat" in w and "lon" in w
+        ]
 
         return config
 

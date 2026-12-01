@@ -5,7 +5,9 @@ Owns the scheduler, COM manager, and UDP manager.
 Bridges background threads to the Qt UI via signals.
 """
 
-from PySide6.QtCore import QObject, Signal
+import time
+
+from PySide6.QtCore import QObject, Signal, QTimer
 from typing import List
 
 from config.app_config import AppConfig, NmeaSentenceConfig
@@ -15,6 +17,9 @@ from core.scheduler import Scheduler, ScheduledSentence
 from core.nmea_parser import build_sentence, build_custom_sentence, parse_sentence, parse_fields
 from core.nmea_sentences import SENTENCE_LOOKUP
 from core.nmea_time import apply_system_time
+from core.ship_sim import ShipSimulator, apply_ship_state
+
+SHIP_TICK_MS = 100   # simulated ship update interval (10 Hz)
 
 
 class NmeaEngine(QObject):
@@ -41,6 +46,9 @@ class NmeaEngine(QObject):
     # Emitted when a UDP endpoint status changes
     udp_status_changed = Signal(str, object)
 
+    # Emitted when the simulated ship moves or changes (ShipState or None)
+    ship_state_changed = Signal(object)
+
     def __init__(self, config: AppConfig, parent=None):
         super().__init__(parent)
         self._config = config
@@ -59,6 +67,14 @@ class NmeaEngine(QObject):
         )
 
         self._scheduler = Scheduler(dispatch=self._dispatch)
+
+        # Simulated ship (Map tab). Runs independently of the I/O engine so
+        # Apply Changes / Start / Stop on connections don't affect it.
+        self.ship_sim = ShipSimulator(config.ship_sim)
+        self._ship_timer = QTimer(self)
+        self._ship_timer.setInterval(SHIP_TICK_MS)
+        self._ship_timer.timeout.connect(self._on_ship_tick)
+        self._ship_last_tick = 0.0
 
     # -----------------------------------------------------------------------
     # Lifecycle
@@ -83,8 +99,51 @@ class NmeaEngine(QObject):
     def reload_config(self, config: AppConfig) -> None:
         """Apply updated config without full restart."""
         self._config = config
+        self.ship_sim.settings = config.ship_sim
         self._scheduler.clear()
         self._load_sentences()
+
+    # -----------------------------------------------------------------------
+    # Simulated ship
+    # -----------------------------------------------------------------------
+
+    def ship_start(self) -> bool:
+        """Start/resume the simulated ship. False if the route is too short."""
+        if not self.ship_sim.start():
+            return False
+        self._ship_last_tick = time.monotonic()
+        self._ship_timer.start()
+        self.ship_state_changed.emit(self.ship_sim.state)
+        return True
+
+    def ship_pause(self) -> None:
+        self._ship_timer.stop()
+        self.ship_sim.pause()
+        self.ship_state_changed.emit(self.ship_sim.state)
+
+    def ship_reset(self) -> None:
+        self._ship_timer.stop()
+        self.ship_sim.reset()
+        self.ship_state_changed.emit(self.ship_sim.state)
+
+    def ship_route_changed(self) -> None:
+        """Call after waypoints are added, moved or removed."""
+        self.ship_sim.waypoints_changed()
+        if not self.ship_sim.running:
+            self._ship_timer.stop()
+        self.ship_state_changed.emit(self.ship_sim.state)
+
+    def ship_settings_changed(self) -> None:
+        """Call after speed / depth / end action / turn rate change."""
+        self.ship_sim.settings_changed()
+        self.ship_state_changed.emit(self.ship_sim.state)
+
+    def _on_ship_tick(self) -> None:
+        now = time.monotonic()
+        dt = now - self._ship_last_tick
+        self._ship_last_tick = now
+        state = self.ship_sim.step(dt)
+        self.ship_state_changed.emit(state)
 
     # -----------------------------------------------------------------------
     # Public helpers
@@ -187,6 +246,8 @@ class NmeaEngine(QObject):
         sentence_id = cfg.sentence_id
         talker_id = cfg.talker_id
         fields = cfg.fields
+        if cfg.use_ship_sim:
+            fields = apply_ship_state(sentence_id, fields, self.ship_sim.state)
         if cfg.use_system_time:
             fields = apply_system_time(sentence_id, fields)
         s_def = SENTENCE_LOOKUP.get(sentence_id)

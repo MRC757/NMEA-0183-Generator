@@ -19,12 +19,15 @@ from ui.tabs.connections_tab import ConnectionsTab
 from ui.tabs.sentences_tab import SentencesTab
 from ui.tabs.fields_tab import FieldsTab
 from ui.tabs.monitor_tab import MonitorTab
+from ui.tabs.map_tab import MapTab
 
 
 CONFIG_FILE_FILTER = "NMEA Tool configuration (*.json);;All files (*)"
 
 # Window geometry is stored in the config but isn't a "change" worth prompting about
 _GEOMETRY_KEYS = ("window_width", "window_height", "window_x", "window_y")
+# Map pan/zoom is saved with the file but isn't a "change" either
+_MAP_VIEW_KEYS = ("map_center_lat", "map_center_lon", "map_zoom")
 
 
 class MainWindow(QMainWindow):
@@ -170,10 +173,13 @@ class MainWindow(QMainWindow):
         self._sentences_tab = SentencesTab(self._config, self._engine)
         self._fields_tab = FieldsTab(self._config, self._engine)
         self._monitor_tab = MonitorTab(self._config, self._engine)
+        self._map_tab = MapTab(self._config, self._engine)
+        self._map_tab.apply_theme(self._config.theme)
 
         self._tabs.addTab(self._connections_tab, "🔌  Connections")
         self._tabs.addTab(self._sentences_tab,   "📋  Sentences")
         self._tabs.addTab(self._fields_tab,       "✏️   Fields")
+        self._tabs.addTab(self._map_tab,          "🗺  Map")
         self._tabs.addTab(self._monitor_tab,      "📡  Monitor")
 
         self.setCentralWidget(self._tabs)
@@ -229,6 +235,7 @@ class MainWindow(QMainWindow):
         self._engine.udp_status_changed.connect(self._connections_tab.on_udp_status_changed)
         self._sentences_tab.sentences_changed.connect(self._fields_tab.refresh)
         self._connections_tab.connections_changed.connect(self._sentences_tab._refresh_output_list)
+        self._map_tab.ship_preset_requested.connect(self._apply_ship_preset)
 
     # -----------------------------------------------------------------------
     # Actions
@@ -302,6 +309,7 @@ class MainWindow(QMainWindow):
 
         from utils.theme import apply_theme
         apply_theme(QApplication.instance(), config.theme)
+        self._map_tab.apply_theme(config.theme)
         self._dark_action.setChecked(config.theme == "dark")
 
         self._status_bar.showMessage(f"Opened {path}", 4000)
@@ -330,6 +338,8 @@ class MainWindow(QMainWindow):
         data = self._config._to_dict()
         for k in _GEOMETRY_KEYS:
             data.pop(k, None)
+        for k in _MAP_VIEW_KEYS:
+            data.get("ship_sim", {}).pop(k, None)
         return data
 
     def _mark_saved(self) -> None:
@@ -381,6 +391,12 @@ class MainWindow(QMainWindow):
         from utils.theme import apply_theme
         self._config.theme = "dark" if checked else "light"
         apply_theme(QApplication.instance(), self._config.theme)
+        self._map_tab.apply_theme(self._config.theme)
+
+    def _apply_ship_preset(self) -> None:
+        summary = self._sentences_tab.apply_ship_preset()
+        QMessageBox.information(self, "Send Ship Data", summary)
+        self._status_bar.showMessage("Ship simulator sentences enabled.", 4000)
 
     def _toggle_close_to_tray(self, checked: bool) -> None:
         self._state.close_to_tray = checked

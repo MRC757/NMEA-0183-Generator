@@ -17,6 +17,10 @@ from typing import List
 from config.app_config import AppConfig, NmeaSentenceConfig
 from core.nmea_sentences import STANDARD_SENTENCES, SENTENCE_LOOKUP, CATEGORIES
 from core.udp_manager import UdpManager
+from core.ship_sim import SIM_FIELDS
+
+# Sentences enabled by the Map tab's "Send ship data" button
+SHIP_PRESET = ["GGA", "RMC", "VTG", "HDT", "ROT", "DPT", "ZDA"]
 
 
 class SentencesTab(QWidget):
@@ -325,6 +329,56 @@ class SentencesTab(QWidget):
     # -----------------------------------------------------------------------
     # Output routing
     # -----------------------------------------------------------------------
+
+    def apply_ship_preset(self) -> str:
+        """
+        Enable the ship-simulator sentence set. Existing sentences keep their
+        rate and outputs; new ones are added at 1 Hz routed to every output.
+        Returns a summary for the user.
+        """
+        all_outputs = [
+            self._output_list.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self._output_list.count())
+        ]
+        added, updated, touched = [], [], []
+        for sid in SHIP_PRESET:
+            cfg = next((c for c in self._config.sentences
+                        if c.sentence_id == sid and not c.is_custom), None)
+            if cfg is None:
+                s_def = SENTENCE_LOOKUP[sid]
+                cfg = NmeaSentenceConfig(
+                    sentence_id=sid, talker_id="GP", enabled=True, rate_hz=1.0,
+                    fields={f.name: f.default for f in s_def.fields},
+                    outputs=list(all_outputs),
+                )
+                self._config.sentences.append(cfg)
+                added.append(sid)
+            else:
+                updated.append(sid)
+            cfg.enabled = True
+            cfg.use_system_time = True
+            cfg.use_ship_sim = sid in SIM_FIELDS
+            touched.append(cfg)
+
+        self._selected_cfg = None
+        self._load_config_sentences()
+        for cfg in touched:
+            self._engine.add_sentence(cfg)
+        self.sentences_changed.emit()
+
+        lines = []
+        if added:
+            lines.append(f"Added at 1 Hz: {', '.join(added)}")
+        if updated:
+            lines.append(f"Enabled and set to follow the ship: {', '.join(updated)}")
+        if not all_outputs:
+            lines.append("No COM or UDP outputs are configured yet — add one on the "
+                         "Connections tab, then route these sentences on the Sentences tab.")
+        elif added:
+            lines.append("New sentences are routed to all configured outputs.")
+        lines.append("Position, heading, speed and depth come from the ship; "
+                     "time comes from the PC clock.")
+        return "\n".join(lines)
 
     def _refresh_output_list(self) -> None:
         self._output_list.clear()
