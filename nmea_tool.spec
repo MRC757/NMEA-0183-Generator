@@ -17,6 +17,8 @@ a = Analysis(
     datas=[
         # Include the resources folder (icons, etc.) if it ever has real files
         ('resources', 'resources'),
+        # MIT license notice must accompany distributed copies
+        ('LICENSE', '.'),
     ],
     hiddenimports=[
         # PySide6 plugins that PyInstaller sometimes misses

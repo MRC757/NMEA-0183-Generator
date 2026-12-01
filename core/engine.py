@@ -13,6 +13,8 @@ from core.com_port_manager import ComPortManager, PortStatus
 from core.udp_manager import UdpManager, UdpStatus
 from core.scheduler import Scheduler, ScheduledSentence
 from core.nmea_parser import build_sentence, build_custom_sentence, parse_sentence, parse_fields
+from core.nmea_sentences import SENTENCE_LOOKUP
+from core.nmea_time import apply_system_time
 
 
 class NmeaEngine(QObject):
@@ -102,7 +104,7 @@ class NmeaEngine(QObject):
 
     def send_now(self, sentence_cfg: NmeaSentenceConfig) -> None:
         """Immediately send a sentence once (outside the scheduler)."""
-        raw = self._build_raw(sentence_cfg)
+        raw = self.build_raw(sentence_cfg)
         self._dispatch(sentence_cfg.outputs, raw)
 
     def add_sentence(self, cfg: NmeaSentenceConfig) -> None:
@@ -110,7 +112,7 @@ class NmeaEngine(QObject):
         scheduled = ScheduledSentence(
             sentence_key=cfg.scheduler_key,
             rate_hz=cfg.rate_hz,
-            build_fn=lambda c=cfg: self._build_raw(c),
+            build_fn=lambda c=cfg: self.build_raw(c),
             output_ids=list(cfg.outputs),
             enabled=cfg.enabled,
         )
@@ -152,10 +154,9 @@ class NmeaEngine(QObject):
                     self._udp.open_receive(udp.host, udp.port)
 
     def _load_sentences(self) -> None:
-        """Register all enabled sentences with the scheduler."""
+        """Register all sentences with the scheduler (it skips disabled ones),
+        so enabling a sentence later takes effect without a restart."""
         for s_cfg in self._config.sentences:
-            if not s_cfg.enabled:
-                continue
             self.add_sentence(s_cfg)
 
     # -----------------------------------------------------------------------
@@ -172,12 +173,30 @@ class NmeaEngine(QObject):
             # Signal to UI (thread-safe via Qt)
             self.sentence_sent.emit(oid, raw)
 
-    def _build_raw(self, cfg: NmeaSentenceConfig) -> str:
-        """Build a raw NMEA sentence string from a config object."""
+    def build_raw(self, cfg: NmeaSentenceConfig) -> str:
+        """
+        Build a raw NMEA sentence string from a config object.
+
+        Called on the scheduler thread while the UI thread may be editing the
+        same config. Each attribute is read exactly once into a local, and the
+        UI replaces ``cfg.fields`` with a new dict rather than mutating it
+        (see NmeaSentenceConfig), so this always sees a consistent snapshot.
+        """
         if cfg.is_custom:
             return build_custom_sentence(cfg.custom_template)
-        field_values = list(cfg.fields.values())
-        return build_sentence(cfg.talker_id, cfg.sentence_id, field_values)
+        sentence_id = cfg.sentence_id
+        talker_id = cfg.talker_id
+        fields = cfg.fields
+        if cfg.use_system_time:
+            fields = apply_system_time(sentence_id, fields)
+        s_def = SENTENCE_LOOKUP.get(sentence_id)
+        if s_def:
+            # Emit fields in the order the sentence definition specifies
+            field_values = [fields.get(f.name, f.default) for f in s_def.fields]
+        else:
+            field_values = list(fields.values())
+        return build_sentence(talker_id, sentence_id, field_values)
+
 
     # -----------------------------------------------------------------------
     # Internal: callbacks from background threads (called on worker threads)

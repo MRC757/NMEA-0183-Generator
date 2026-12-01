@@ -1,28 +1,52 @@
 """
 ui/tabs/connections_tab.py
 Connections tab: add/remove/configure COM ports and UDP endpoints.
+
+The two tables are the working copy. Adding, removing or editing rows does
+not touch the config until "Apply Changes" (which also restarts the engine)
+or a file save (which calls sync_to_config without restarting).
 """
+
+from typing import List, TypeVar, cast
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QTableWidget, QTableWidgetItem,
     QHeaderView, QLabel, QComboBox, QSpinBox,
-    QLineEdit, QCheckBox, QMessageBox
+    QLineEdit, QCheckBox, QMessageBox, QAbstractItemView
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent
 from PySide6.QtGui import QColor
 
 from config.app_config import AppConfig, ComPortConfig, UdpEndpointConfig
+from core.udp_manager import UdpManager
+
+W = TypeVar("W", bound=QWidget)
+
+PARITY_KEYS = ["N", "E", "O", "M", "S"]
+
+# COM table columns
+COM_ENABLED, COM_PORT, COM_BAUD, COM_PARITY, COM_STOP, COM_LABEL = range(6)
+# UDP table columns
+UDP_ENABLED, UDP_HOST, UDP_PORT, UDP_LOCAL, UDP_SEND, UDP_RECV, UDP_LABEL = range(7)
 
 
 class ConnectionsTab(QWidget):
 
     connections_changed = Signal()  # emitted after Apply Changes restarts the engine
 
+    # Baud-rate detection runs on a worker thread; it reports back through
+    # these signals, which Qt delivers on the UI thread (queued connection).
+    _baud_detected = Signal(str, int)
+    _baud_failed = Signal(str)
+
     def __init__(self, config: AppConfig, engine, parent=None):
         super().__init__(parent)
         self._config = config
         self._engine = engine
+        self._pending = False
+        self._baud_detected.connect(self._on_baud_detected)
+        self._baud_failed.connect(self._on_baud_failed)
         self._setup_ui()
         self._load_from_config()
 
@@ -38,9 +62,9 @@ class ConnectionsTab(QWidget):
             ["Enabled", "Port", "Baud Rate", "Parity", "Stop Bits", "Label"]
         )
         self._com_table.horizontalHeader().setSectionResizeMode(
-            5, QHeaderView.ResizeMode.Stretch
+            COM_LABEL, QHeaderView.ResizeMode.Stretch
         )
-        self._com_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._com_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         com_layout.addWidget(self._com_table)
 
         com_btn_row = QHBoxLayout()
@@ -73,9 +97,9 @@ class ConnectionsTab(QWidget):
             ["Enabled", "Host / IP", "Remote Port", "Local Port", "Send", "Receive", "Label"]
         )
         self._udp_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch
+            UDP_HOST, QHeaderView.ResizeMode.Stretch
         )
-        self._udp_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._udp_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         udp_layout.addWidget(self._udp_table)
 
         udp_btn_row = QHBoxLayout()
@@ -101,6 +125,65 @@ class ConnectionsTab(QWidget):
         layout.addLayout(apply_row)
 
     # -----------------------------------------------------------------------
+    # Table helpers
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _cell(table: QTableWidget, row: int, col: int, cls: type[W]) -> W:
+        """Typed access to a cell widget created by _add_com_row/_add_udp_row."""
+        return cast(W, table.cellWidget(row, col))
+
+    def _place(self, table: QTableWidget, row: int, col: int, widget: QWidget) -> None:
+        """Put a widget in a cell; clicking into it selects that row, and
+        editing it marks the tab as having unapplied changes."""
+        widget.installEventFilter(self)
+        widget.setProperty("_conn_table", "com" if table is self._com_table else "udp")
+        if isinstance(widget, QCheckBox):
+            widget.toggled.connect(self._mark_pending)
+        elif isinstance(widget, QComboBox):
+            widget.currentTextChanged.connect(self._mark_pending)
+        elif isinstance(widget, QLineEdit):
+            widget.textEdited.connect(self._mark_pending)
+        elif isinstance(widget, QSpinBox):
+            widget.valueChanged.connect(self._mark_pending)
+        table.setCellWidget(row, col, widget)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.FocusIn and isinstance(obj, QWidget):
+            which = obj.property("_conn_table")
+            table = self._com_table if which == "com" else \
+                self._udp_table if which == "udp" else None
+            if table is not None:
+                row = self._row_of(table, obj)
+                if row >= 0:
+                    table.selectRow(row)
+        return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _row_of(table: QTableWidget, widget: QWidget) -> int:
+        for r in range(table.rowCount()):
+            for c in range(table.columnCount()):
+                if table.cellWidget(r, c) is widget:
+                    return r
+        return -1
+
+    @staticmethod
+    def _selected_rows(table: QTableWidget) -> List[int]:
+        model = table.selectionModel()
+        rows = {i.row() for i in model.selectedRows()} if model else set()
+        if not rows and table.currentRow() >= 0 and table.rowCount():
+            rows = {table.currentRow()}
+        return sorted(rows)
+
+    def _mark_pending(self, *_args) -> None:
+        if not self._pending:
+            self._pending = True
+            self._status_label.setText("Changes not applied — press Apply Changes")
+
+    def has_pending_changes(self) -> bool:
+        return self._pending
+
+    # -----------------------------------------------------------------------
     # COM port table
     # -----------------------------------------------------------------------
 
@@ -112,131 +195,127 @@ class ConnectionsTab(QWidget):
         self._udp_table.setRowCount(0)
         for udp in self._config.udp_endpoints:
             self._add_udp_row(udp)
+        self._pending = False
 
     def _add_com_port(self) -> None:
-        cp = ComPortConfig()
-        self._config.com_ports.append(cp)
-        self._add_com_row(cp)
+        self._add_com_row(ComPortConfig())
+        self._com_table.selectRow(self._com_table.rowCount() - 1)
+        self._mark_pending()
 
     def _add_com_row(self, cp: ComPortConfig) -> None:
-        row = self._com_table.rowCount()
-        self._com_table.insertRow(row)
+        t = self._com_table
+        row = t.rowCount()
+        t.insertRow(row)
 
         enabled_cb = QCheckBox()
         enabled_cb.setChecked(cp.enabled)
         enabled_cb.setStyleSheet("margin-left: 10px;")
-        self._com_table.setCellWidget(row, 0, enabled_cb)
+        self._place(t, row, COM_ENABLED, enabled_cb)
 
         available_ports = self._engine.available_com_ports()
         port_combo = QComboBox()
         port_combo.setEditable(True)
         port_combo.addItems(available_ports or ["COM1", "COM2", "COM3", "COM4"])
         port_combo.setCurrentText(cp.port)
-        self._com_table.setCellWidget(row, 1, port_combo)
+        self._place(t, row, COM_PORT, port_combo)
 
         baud_combo = QComboBox()
         baud_combo.addItems(["4800", "9600", "19200", "38400", "57600", "115200"])
         baud_combo.setCurrentText(str(cp.baudrate))
-        self._com_table.setCellWidget(row, 2, baud_combo)
+        self._place(t, row, COM_BAUD, baud_combo)
 
         parity_combo = QComboBox()
         parity_combo.addItems(["N - None", "E - Even", "O - Odd", "M - Mark", "S - Space"])
-        parity_map = {"N": 0, "E": 1, "O": 2, "M": 3, "S": 4}
-        parity_combo.setCurrentIndex(parity_map.get(cp.parity, 0))
-        self._com_table.setCellWidget(row, 3, parity_combo)
+        parity_combo.setCurrentIndex(
+            PARITY_KEYS.index(cp.parity) if cp.parity in PARITY_KEYS else 0
+        )
+        self._place(t, row, COM_PARITY, parity_combo)
 
         stop_combo = QComboBox()
         stop_combo.addItems(["1", "1.5", "2"])
-        stop_combo.setCurrentText(str(cp.stopbits))
-        self._com_table.setCellWidget(row, 4, stop_combo)
+        stop_combo.setCurrentText(f"{cp.stopbits:g}")
+        self._place(t, row, COM_STOP, stop_combo)
 
-        label_edit = QLineEdit(cp.label)
-        self._com_table.setCellWidget(row, 5, label_edit)
+        self._place(t, row, COM_LABEL, QLineEdit(cp.label))
 
     def _remove_com_port(self) -> None:
-        rows = sorted(set(i.row() for i in self._com_table.selectedItems()), reverse=True)
-        for row in rows:
+        rows = self._selected_rows(self._com_table)
+        if not rows:
+            QMessageBox.information(
+                self, "Remove COM Port",
+                "Select a row first (click its row number or any field in it)."
+            )
+            return
+        for row in reversed(rows):
             self._com_table.removeRow(row)
-            if row < len(self._config.com_ports):
-                self._config.com_ports.pop(row)
+        self._mark_pending()
 
     def _refresh_com_ports(self) -> None:
         ports = self._engine.available_com_ports()
         for row in range(self._com_table.rowCount()):
-            combo = self._com_table.cellWidget(row, 1)
-            if isinstance(combo, QComboBox):
-                current = combo.currentText()
-                combo.clear()
-                combo.addItems(ports or ["COM1"])
-                combo.setCurrentText(current)
+            combo = self._cell(self._com_table, row, COM_PORT, QComboBox)
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(ports or ["COM1"])
+            combo.setCurrentText(current)
+            combo.blockSignals(False)
 
     def _detect_baud_rate(self) -> None:
         """Auto-detect baud rate for the selected COM row."""
-        rows = sorted(set(i.row() for i in self._com_table.selectedItems()))
+        rows = self._selected_rows(self._com_table)
         if not rows:
             QMessageBox.information(self, "Detect Baud Rate",
                                     "Select a COM port row first.")
             return
-        row = rows[0]
-        port_widget = self._com_table.cellWidget(row, 1)
-        if not isinstance(port_widget, QComboBox):
-            return
-        port_name = port_widget.currentText()
+        port_name = self._cell(self._com_table, rows[0], COM_PORT, QComboBox).currentText()
         if not port_name:
             return
 
         self._com_detect_btn.setEnabled(False)
         self._status_label.setText(f"Detecting {port_name}…")
+        # Callbacks run on the detection thread; emitting a signal is the
+        # thread-safe way to hand the result to the UI thread.
+        self._engine.detect_com_baudrate(
+            port_name, self._baud_detected.emit, self._baud_failed.emit
+        )
 
-        def on_detected(port: str, baud: int) -> None:
-            QTimer.singleShot(0, lambda: _apply_detected(port, baud))
+    def _on_baud_detected(self, port: str, baud: int) -> None:
+        for r in range(self._com_table.rowCount()):
+            if self._cell(self._com_table, r, COM_PORT, QComboBox).currentText() == port:
+                self._cell(self._com_table, r, COM_BAUD, QComboBox).setCurrentText(str(baud))
+        self._com_detect_btn.setEnabled(True)
+        self._flash_status(f"✓ {port} detected at {baud} baud — press Apply Changes")
 
-        def on_failed(port: str) -> None:
-            QTimer.singleShot(0, lambda: _apply_failed(port))
-
-        def _apply_detected(port: str, baud: int) -> None:
-            for r in range(self._com_table.rowCount()):
-                pw = self._com_table.cellWidget(r, 1)
-                if isinstance(pw, QComboBox) and pw.currentText() == port:
-                    bw = self._com_table.cellWidget(r, 2)
-                    if isinstance(bw, QComboBox):
-                        bw.setCurrentText(str(baud))
-            self._com_detect_btn.setEnabled(True)
-            self._status_label.setText(f"✓ {port} detected at {baud} baud")
-            _schedule_label_clear(self._status_label)
-
-        def _apply_failed(port: str) -> None:
-            self._com_detect_btn.setEnabled(True)
-            self._status_label.setText(f"✗ Could not detect baud rate for {port}")
-            _schedule_label_clear(self._status_label)
-
-        self._engine.detect_com_baudrate(port_name, on_detected, on_failed)
+    def _on_baud_failed(self, port: str) -> None:
+        self._com_detect_btn.setEnabled(True)
+        self._flash_status(f"✗ Could not detect baud rate for {port}")
 
     # -----------------------------------------------------------------------
     # UDP endpoint table
     # -----------------------------------------------------------------------
 
     def _add_udp_endpoint(self) -> None:
-        udp = UdpEndpointConfig()
-        self._config.udp_endpoints.append(udp)
-        self._add_udp_row(udp)
+        self._add_udp_row(UdpEndpointConfig())
+        self._udp_table.selectRow(self._udp_table.rowCount() - 1)
+        self._mark_pending()
 
     def _add_udp_row(self, udp: UdpEndpointConfig) -> None:
-        row = self._udp_table.rowCount()
-        self._udp_table.insertRow(row)
+        t = self._udp_table
+        row = t.rowCount()
+        t.insertRow(row)
 
         enabled_cb = QCheckBox()
         enabled_cb.setChecked(udp.enabled)
         enabled_cb.setStyleSheet("margin-left: 10px;")
-        self._udp_table.setCellWidget(row, 0, enabled_cb)
+        self._place(t, row, UDP_ENABLED, enabled_cb)
 
-        host_edit = QLineEdit(udp.host)
-        self._udp_table.setCellWidget(row, 1, host_edit)
+        self._place(t, row, UDP_HOST, QLineEdit(udp.host))
 
         port_spin = QSpinBox()
         port_spin.setRange(1, 65535)
         port_spin.setValue(udp.port)
-        self._udp_table.setCellWidget(row, 2, port_spin)
+        self._place(t, row, UDP_PORT, port_spin)
 
         local_port_spin = QSpinBox()
         local_port_spin.setRange(0, 65535)
@@ -248,76 +327,85 @@ class ConnectionsTab(QWidget):
             "the same source port across restarts.\n"
             "0 = let the OS pick an ephemeral port."
         )
-        self._udp_table.setCellWidget(row, 3, local_port_spin)
+        self._place(t, row, UDP_LOCAL, local_port_spin)
 
         send_cb = QCheckBox()
         send_cb.setChecked(udp.send)
         send_cb.setStyleSheet("margin-left: 10px;")
-        self._udp_table.setCellWidget(row, 4, send_cb)
+        self._place(t, row, UDP_SEND, send_cb)
 
         recv_cb = QCheckBox()
         recv_cb.setChecked(udp.receive)
         recv_cb.setStyleSheet("margin-left: 10px;")
-        self._udp_table.setCellWidget(row, 5, recv_cb)
+        self._place(t, row, UDP_RECV, recv_cb)
 
-        label_edit = QLineEdit(udp.label)
-        self._udp_table.setCellWidget(row, 6, label_edit)
+        self._place(t, row, UDP_LABEL, QLineEdit(udp.label))
 
     def _remove_udp_endpoint(self) -> None:
-        rows = sorted(set(i.row() for i in self._udp_table.selectedItems()), reverse=True)
-        for row in rows:
+        rows = self._selected_rows(self._udp_table)
+        if not rows:
+            QMessageBox.information(
+                self, "Remove UDP Endpoint",
+                "Select a row first (click its row number or any field in it)."
+            )
+            return
+        for row in reversed(rows):
             self._udp_table.removeRow(row)
-            if row < len(self._config.udp_endpoints):
-                self._config.udp_endpoints.pop(row)
+        self._mark_pending()
 
     # -----------------------------------------------------------------------
     # Apply
     # -----------------------------------------------------------------------
 
-    def _apply_changes(self) -> None:
-        """Read table values back into config and restart the engine."""
-        parity_keys = ["N", "E", "O", "M", "S"]
-
-        # COM ports
+    def sync_to_config(self) -> None:
+        """Copy the table contents into the config (no engine restart)."""
+        c = self._com_table
         com_ports = []
-        for row in range(self._com_table.rowCount()):
-            enabled = self._com_table.cellWidget(row, 0).isChecked()
-            port = self._com_table.cellWidget(row, 1).currentText()
-            baud = int(self._com_table.cellWidget(row, 2).currentText())
-            parity_idx = self._com_table.cellWidget(row, 3).currentIndex()
-            parity = parity_keys[parity_idx]
-            stop = float(self._com_table.cellWidget(row, 4).currentText())
-            label = self._com_table.cellWidget(row, 5).text()
+        for row in range(c.rowCount()):
             com_ports.append(ComPortConfig(
-                port=port, baudrate=baud, parity=parity,
-                stopbits=stop, enabled=enabled, label=label
+                enabled=self._cell(c, row, COM_ENABLED, QCheckBox).isChecked(),
+                port=self._cell(c, row, COM_PORT, QComboBox).currentText().strip(),
+                baudrate=int(self._cell(c, row, COM_BAUD, QComboBox).currentText()),
+                parity=PARITY_KEYS[self._cell(c, row, COM_PARITY, QComboBox).currentIndex()],
+                stopbits=float(self._cell(c, row, COM_STOP, QComboBox).currentText()),
+                label=self._cell(c, row, COM_LABEL, QLineEdit).text(),
             ))
         self._config.com_ports = com_ports
 
-        # UDP endpoints
+        u = self._udp_table
         udp_endpoints = []
-        for row in range(self._udp_table.rowCount()):
-            enabled    = self._udp_table.cellWidget(row, 0).isChecked()
-            host       = self._udp_table.cellWidget(row, 1).text()
-            port       = self._udp_table.cellWidget(row, 2).value()
-            local_port = self._udp_table.cellWidget(row, 3).value()
-            send       = self._udp_table.cellWidget(row, 4).isChecked()
-            recv       = self._udp_table.cellWidget(row, 5).isChecked()
-            label      = self._udp_table.cellWidget(row, 6).text()
+        for row in range(u.rowCount()):
             udp_endpoints.append(UdpEndpointConfig(
-                host=host, port=port, local_port=local_port,
-                enabled=enabled, send=send, receive=recv, label=label
+                enabled=self._cell(u, row, UDP_ENABLED, QCheckBox).isChecked(),
+                host=self._cell(u, row, UDP_HOST, QLineEdit).text().strip(),
+                port=self._cell(u, row, UDP_PORT, QSpinBox).value(),
+                local_port=self._cell(u, row, UDP_LOCAL, QSpinBox).value(),
+                send=self._cell(u, row, UDP_SEND, QCheckBox).isChecked(),
+                receive=self._cell(u, row, UDP_RECV, QCheckBox).isChecked(),
+                label=self._cell(u, row, UDP_LABEL, QLineEdit).text(),
             ))
         self._config.udp_endpoints = udp_endpoints
 
-        # Restart engine with new config
+    def _apply_changes(self) -> None:
+        """Read table values back into config and restart the engine."""
+        self.sync_to_config()
+
         self._engine.stop()
         self._engine.reload_config(self._config)
         self._engine.start()
 
-        self._status_label.setText("✓ Applied")
-        _schedule_label_clear(self._status_label)
+        self._pending = False
+        self._flash_status("✓ Applied")
         self.connections_changed.emit()
+
+    def _flash_status(self, text: str) -> None:
+        self._status_label.setText(text)
+        QTimer.singleShot(3000, self._restore_status)
+
+    def _restore_status(self) -> None:
+        self._status_label.setText(
+            "Changes not applied — press Apply Changes" if self._pending else ""
+        )
 
     # -----------------------------------------------------------------------
     # Engine status slots
@@ -326,31 +414,25 @@ class ConnectionsTab(QWidget):
     def on_com_status_changed(self, port_name: str, status) -> None:
         color = QColor("#2ecc71") if status.connected else QColor("#e74c3c")
         for row in range(self._com_table.rowCount()):
-            combo = self._com_table.cellWidget(row, 1)
-            if combo and combo.currentText() == port_name:
-                for col in range(self._com_table.columnCount()):
-                    item = self._com_table.item(row, col)
-                    if not item:
-                        item = QTableWidgetItem()
-                        self._com_table.setItem(row, col, item)
-                    item.setBackground(color)
+            combo = self._com_table.cellWidget(row, COM_PORT)
+            if isinstance(combo, QComboBox) and combo.currentText() == port_name:
+                self._paint_row(self._com_table, row, color)
 
     def on_udp_status_changed(self, endpoint_id: str, status) -> None:
         color = QColor("#2ecc71") if status.active else QColor("#e74c3c")
         for row in range(self._udp_table.rowCount()):
-            host = self._udp_table.cellWidget(row, 1)
-            port = self._udp_table.cellWidget(row, 2)
-            if host and port:
-                from core.udp_manager import UdpManager
+            host = self._udp_table.cellWidget(row, UDP_HOST)
+            port = self._udp_table.cellWidget(row, UDP_PORT)
+            if isinstance(host, QLineEdit) and isinstance(port, QSpinBox):
                 eid = UdpManager.make_endpoint_id(host.text(), port.value())
                 if eid == endpoint_id:
-                    for col in range(self._udp_table.columnCount()):
-                        item = self._udp_table.item(row, col)
-                        if not item:
-                            item = QTableWidgetItem()
-                            self._udp_table.setItem(row, col, item)
-                        item.setBackground(color)
+                    self._paint_row(self._udp_table, row, color)
 
-
-def _schedule_label_clear(label: "QLabel") -> None:
-    QTimer.singleShot(3000, lambda: label.setText(""))
+    @staticmethod
+    def _paint_row(table: QTableWidget, row: int, color: QColor) -> None:
+        for col in range(table.columnCount()):
+            item = table.item(row, col)
+            if item is None:
+                item = QTableWidgetItem()
+                table.setItem(row, col, item)
+            item.setBackground(color)

@@ -3,14 +3,17 @@ ui/main_window.py
 Main application window with tabbed interface and system tray support.
 """
 
+import os
+
 from PySide6.QtWidgets import (
     QMainWindow, QTabWidget, QWidget, QVBoxLayout,
-    QStatusBar, QMenuBar, QMenu, QMessageBox, QSystemTrayIcon
+    QStatusBar, QMenuBar, QMenu, QMessageBox, QSystemTrayIcon,
+    QFileDialog, QApplication
 )
-from PySide6.QtGui import QIcon, QAction, QCloseEvent
+from PySide6.QtGui import QIcon, QAction, QCloseEvent, QKeySequence
 from PySide6.QtCore import Qt, QTimer
 
-from config.app_config import AppConfig
+from config.app_config import AppConfig, AppState, CONFIG_FILE
 from core.engine import NmeaEngine
 from ui.tabs.connections_tab import ConnectionsTab
 from ui.tabs.sentences_tab import SentencesTab
@@ -18,32 +21,40 @@ from ui.tabs.fields_tab import FieldsTab
 from ui.tabs.monitor_tab import MonitorTab
 
 
+CONFIG_FILE_FILTER = "NMEA Tool configuration (*.json);;All files (*)"
+
+# Window geometry is stored in the config but isn't a "change" worth prompting about
+_GEOMETRY_KEYS = ("window_width", "window_height", "window_x", "window_y")
+
+
 class MainWindow(QMainWindow):
 
-    def __init__(self, config: AppConfig, parent=None):
+    def __init__(
+        self,
+        config: AppConfig,
+        config_path: str = CONFIG_FILE,
+        state: AppState | None = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self._config = config
-        self._engine = NmeaEngine(config)
+        self._config_path = os.path.abspath(config_path)
+        self._state = state or AppState()
         self._tray_icon: QSystemTrayIcon | None = None
 
         self._setup_window()
         self._setup_menu()
-        self._setup_tabs()
         self._setup_status_bar()
         self._setup_tray()
-        self._connect_engine_signals()
-
-        # Auto-start engine if any connections are enabled
-        if any(c.enabled for c in config.com_ports) or \
-           any(u.enabled for u in config.udp_endpoints):
-            self._engine.start()
+        self._build_session(config)
+        self._mark_saved()
 
     # -----------------------------------------------------------------------
     # Setup
     # -----------------------------------------------------------------------
 
     def _setup_window(self) -> None:
-        self.setWindowTitle("NMEA Tool")
+        self._update_title()
         self.resize(self._config.window_width, self._config.window_height)
         self.move(self._config.window_x, self._config.window_y)
 
@@ -53,16 +64,31 @@ class MainWindow(QMainWindow):
         # File menu
         file_menu = menu_bar.addMenu("&File")
 
+        open_action = QAction("&Open Configuration...", self)
+        open_action.setShortcut(QKeySequence.StandardKey.Open)
+        open_action.triggered.connect(self._open_config_dialog)
+        file_menu.addAction(open_action)
+
+        self._recent_menu = file_menu.addMenu("Open &Recent")
+        self._rebuild_recent_menu()
+
+        file_menu.addSeparator()
+
         save_action = QAction("&Save Configuration", self)
-        save_action.setShortcut("Ctrl+S")
+        save_action.setShortcut(QKeySequence.StandardKey.Save)
         save_action.triggered.connect(self._save_config)
         file_menu.addAction(save_action)
+
+        save_as_action = QAction("Save Configuration &As...", self)
+        save_as_action.setShortcut("Ctrl+Shift+S")
+        save_as_action.triggered.connect(self._save_config_as)
+        file_menu.addAction(save_as_action)
 
         file_menu.addSeparator()
 
         exit_action = QAction("E&xit", self)
         exit_action.setShortcut("Ctrl+Q")
-        exit_action.triggered.connect(self.close)
+        exit_action.triggered.connect(self._quit_app)
         file_menu.addAction(exit_action)
 
         # Engine menu
@@ -85,6 +111,16 @@ class MainWindow(QMainWindow):
         view_menu.addAction(dark_action)
         self._dark_action = dark_action
 
+        tray_action = QAction("&Minimize to Tray on Close", self, checkable=True)
+        tray_action.setChecked(self._state.close_to_tray)
+        tray_action.setToolTip(
+            "Checked: the window close button keeps NMEA Tool running in the\n"
+            "system tray. Unchecked: closing the window quits the program."
+        )
+        tray_action.toggled.connect(self._toggle_close_to_tray)
+        view_menu.addAction(tray_action)
+        self._tray_action = tray_action
+
         # Help menu
         help_menu = menu_bar.addMenu("&Help")
 
@@ -98,6 +134,33 @@ class MainWindow(QMainWindow):
         about_action = QAction("&About", self)
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
+
+    def _build_session(self, config: AppConfig) -> None:
+        """
+        Create the engine and tabs for a config. Called at startup and again
+        whenever a different configuration file is opened.
+        """
+        old_engine: NmeaEngine | None = getattr(self, "_engine", None)
+        old_tabs = getattr(self, "_tabs", None)
+        current_index = old_tabs.currentIndex() if old_tabs else 0
+
+        if old_engine:
+            old_engine.stop()
+            old_engine.deleteLater()
+
+        self._config = config
+        self._engine = NmeaEngine(config)
+        self._setup_tabs()
+        self._connect_engine_signals()
+        self._tabs.setCurrentIndex(current_index)
+
+        if old_tabs:
+            old_tabs.deleteLater()
+
+        # Auto-start engine if any connections are enabled
+        if any(c.enabled for c in config.com_ports) or \
+           any(u.enabled for u in config.udp_endpoints):
+            self._engine.start()
 
     def _setup_tabs(self) -> None:
         self._tabs = QTabWidget()
@@ -128,7 +191,7 @@ class MainWindow(QMainWindow):
         )
 
         self._tray_icon = QSystemTrayIcon(icon, self)
-        self._tray_icon.setToolTip("NMEA Tool")
+        self._tray_icon.setToolTip(self.windowTitle())
 
         tray_menu = QMenu()
 
@@ -171,13 +234,140 @@ class MainWindow(QMainWindow):
     # Actions
     # -----------------------------------------------------------------------
 
-    def _save_config(self) -> None:
+    def _save_config(self) -> bool:
+        """Save to the current configuration file. Returns True on success."""
+        return self._write_config(self._config_path)
+
+    def _save_config_as(self) -> bool:
+        """Choose a file location and save the configuration there."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Configuration As", self._config_path, CONFIG_FILE_FILTER
+        )
+        if not path:
+            return False
+        if not os.path.splitext(path)[1]:
+            path += ".json"
+        return self._write_config(path)
+
+    def _write_config(self, path: str) -> bool:
+        # Save what the Connections tab shows, even if Apply wasn't pressed
+        self._connections_tab.sync_to_config()
         self._config.window_width = self.width()
         self._config.window_height = self.height()
         self._config.window_x = self.x()
         self._config.window_y = self.y()
-        self._config.save()
-        self._status_bar.showMessage("Configuration saved.", 3000)
+        try:
+            self._config.save(path)
+        except OSError as e:
+            QMessageBox.critical(
+                self, "Save Failed",
+                f"Could not save configuration to:\n{path}\n\n{e}"
+            )
+            return False
+        self._set_current_path(path)
+        self._mark_saved()
+        self._status_bar.showMessage(f"Configuration saved to {path}", 4000)
+        return True
+
+    def _open_config_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Configuration",
+            os.path.dirname(self._config_path), CONFIG_FILE_FILTER
+        )
+        if path:
+            self._open_config(path)
+
+    def _open_config(self, path: str) -> None:
+        """Load a configuration file and rebuild the UI around it."""
+        if not self._confirm_discard_changes():
+            return
+        try:
+            config = AppConfig.load_file(path)
+        except FileNotFoundError:
+            QMessageBox.warning(self, "Open Failed", f"File not found:\n{path}")
+            self._state.remove_recent(path)
+            self._state.save()
+            self._rebuild_recent_menu()
+            return
+        except Exception as e:
+            QMessageBox.critical(
+                self, "Open Failed",
+                f"Could not open configuration:\n{path}\n\n{e}"
+            )
+            return
+
+        self._build_session(config)
+        self._set_current_path(path)
+        self._mark_saved()
+
+        from utils.theme import apply_theme
+        apply_theme(QApplication.instance(), config.theme)
+        self._dark_action.setChecked(config.theme == "dark")
+
+        self._status_bar.showMessage(f"Opened {path}", 4000)
+
+    def _confirm_discard_changes(self) -> bool:
+        """If there are unsaved changes, offer to save. False = cancel."""
+        self._connections_tab.sync_to_config()
+        if not self._is_modified():
+            return True
+        reply = QMessageBox.question(
+            self, "Unsaved Changes",
+            f"Save changes to {os.path.basename(self._config_path)} "
+            "before opening another configuration?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if reply == QMessageBox.StandardButton.Save:
+            return self._save_config()
+        return reply == QMessageBox.StandardButton.Discard
+
+    # --- current file / modified tracking ---------------------------------
+
+    def _config_snapshot(self) -> dict:
+        data = self._config._to_dict()
+        for k in _GEOMETRY_KEYS:
+            data.pop(k, None)
+        return data
+
+    def _mark_saved(self) -> None:
+        self._saved_snapshot = self._config_snapshot()
+
+    def _is_modified(self) -> bool:
+        return self._config_snapshot() != self._saved_snapshot
+
+    def _set_current_path(self, path: str) -> None:
+        self._config_path = os.path.abspath(path)
+        self._state.set_current(self._config_path)
+        self._state.save()
+        self._rebuild_recent_menu()
+        self._update_title()
+
+    def _update_title(self) -> None:
+        name = os.path.basename(self._config_path)
+        self.setWindowTitle(f"NMEA Tool \u2014 {name}")
+        if self._tray_icon:
+            self._tray_icon.setToolTip(f"NMEA Tool \u2014 {name}")
+
+    def _rebuild_recent_menu(self) -> None:
+        self._recent_menu.clear()
+        for i, path in enumerate(self._state.recent_files, start=1):
+            action = QAction(f"&{i}  {path}", self._recent_menu)
+            action.triggered.connect(lambda _=False, p=path: self._open_config(p))
+            self._recent_menu.addAction(action)
+        if self._state.recent_files:
+            self._recent_menu.addSeparator()
+            clear_action = QAction("Clear Recent List", self._recent_menu)
+            clear_action.triggered.connect(self._clear_recent)
+            self._recent_menu.addAction(clear_action)
+        self._recent_menu.setEnabled(bool(self._state.recent_files))
+
+    def _clear_recent(self) -> None:
+        self._state.recent_files.clear()
+        self._state.save()
+        self._rebuild_recent_menu()
 
     def _start_engine(self) -> None:
         self._engine.start()
@@ -188,10 +378,13 @@ class MainWindow(QMainWindow):
         self._status_bar.showMessage("Engine stopped.", 3000)
 
     def _toggle_theme(self, checked: bool) -> None:
-        from PySide6.QtWidgets import QApplication
         from utils.theme import apply_theme
         self._config.theme = "dark" if checked else "light"
         apply_theme(QApplication.instance(), self._config.theme)
+
+    def _toggle_close_to_tray(self, checked: bool) -> None:
+        self._state.close_to_tray = checked
+        self._state.save()
 
     def _show_quick_start(self) -> None:
         from ui.dialogs.quick_start_dialog import QuickStartDialog
@@ -226,8 +419,9 @@ class MainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         self._engine.stop()
-        self._save_config()
-        from PySide6.QtWidgets import QApplication
+        self._save_config()   # auto-save to the current configuration file
+        if self._tray_icon:
+            self._tray_icon.hide()
         QApplication.quit()
 
     # -----------------------------------------------------------------------
@@ -235,13 +429,18 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Minimize to tray instead of closing."""
-        event.ignore()
-        self.hide()
-        if self._tray_icon:
+        """Hide to the tray or quit, depending on View > Minimize to Tray on Close."""
+        tray_ok = self._tray_icon is not None and QSystemTrayIcon.isSystemTrayAvailable()
+        if self._state.close_to_tray and tray_ok and self._tray_icon:
+            event.ignore()
+            self.hide()
             self._tray_icon.showMessage(
                 "NMEA Tool",
-                "Running in background. Double-click to restore.",
+                "Still running in the system tray. Double-click the icon to "
+                "restore, or turn this off under View > Minimize to Tray on Close.",
                 QSystemTrayIcon.MessageIcon.Information,
-                2000,
+                3000,
             )
+            return
+        event.accept()
+        self._quit_app()

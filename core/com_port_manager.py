@@ -53,6 +53,9 @@ class ComPortManager:
         self._stop_events: Dict[str, threading.Event] = {}
         self._statuses: Dict[str, PortStatus] = {}
         self._lock = threading.Lock()
+        # One write lock per port: the scheduler thread and the UI thread
+        # ("Send Now") can both send, and their bytes must not interleave.
+        self._write_locks: Dict[str, threading.Lock] = {}
 
     def available_ports(self) -> list:
         """Return list of available COM port names on this machine."""
@@ -100,6 +103,7 @@ class ComPortManager:
             self._ports[port_name] = ser
             self._stop_events[port_name] = stop_event
             self._threads[port_name] = thread
+            self._write_locks[port_name] = threading.Lock()
 
         status = PortStatus(port=port_name, connected=True)
         self._statuses[port_name] = status
@@ -114,12 +118,18 @@ class ComPortManager:
             stop_event = self._stop_events.pop(port_name, None)
             ser = self._ports.pop(port_name, None)
             self._threads.pop(port_name, None)
+            write_lock = self._write_locks.pop(port_name, None)
 
         if stop_event:
             stop_event.set()
         if ser and ser.is_open:
             try:
-                ser.close()
+                # Don't close mid-write
+                if write_lock:
+                    with write_lock:
+                        ser.close()
+                else:
+                    ser.close()
             except Exception:
                 pass
 
@@ -129,20 +139,27 @@ class ComPortManager:
 
     def close_all(self) -> None:
         """Close all open COM ports."""
-        for port_name in list(self._ports.keys()):
+        with self._lock:
+            names = list(self._ports.keys())
+        for port_name in names:
             self.close(port_name)
 
     def send(self, port_name: str, sentence: str) -> bool:
-        """Send a raw NMEA sentence string to a COM port."""
+        """Send a raw NMEA sentence string to a COM port. Thread-safe."""
         with self._lock:
             ser = self._ports.get(port_name)
-        if not ser or not ser.is_open:
+            write_lock = self._write_locks.get(port_name)
+        if not ser or not write_lock:
             return False
         try:
             data = sentence.encode("ascii", errors="replace")
-            ser.write(data)
-            if port_name in self._statuses:
-                self._statuses[port_name].bytes_sent += len(data)
+            with write_lock:
+                if not ser.is_open:
+                    return False
+                ser.write(data)
+                status = self._statuses.get(port_name)
+                if status:
+                    status.bytes_sent += len(data)
             return True
         except Exception as e:
             self._on_error(port_name, f"Send error on {port_name}: {e}")
@@ -150,7 +167,9 @@ class ComPortManager:
 
     def send_to_all(self, sentence: str) -> None:
         """Send a sentence to all open COM ports."""
-        for port_name in list(self._ports.keys()):
+        with self._lock:
+            names = list(self._ports.keys())
+        for port_name in names:
             self.send(port_name, sentence)
 
     def get_status(self, port_name: str) -> Optional[PortStatus]:

@@ -7,12 +7,13 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QListWidget, QListWidgetItem, QTableWidget, QTableWidgetItem,
     QHeaderView, QPushButton, QLabel, QLineEdit,
-    QComboBox, QGroupBox, QTextEdit
+    QComboBox, QGroupBox, QTextEdit, QCheckBox
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 
 from config.app_config import AppConfig, NmeaSentenceConfig
 from core.nmea_sentences import SENTENCE_LOOKUP, NmeaFieldDef
+from core.nmea_time import CLOCK_FIELDS, sentence_uses_clock
 
 
 class FieldsTab(QWidget):
@@ -21,8 +22,15 @@ class FieldsTab(QWidget):
         super().__init__(parent)
         self._config = config
         self._engine = engine
+        self._current_cfg: NmeaSentenceConfig | None = None
         self._setup_ui()
         self._load_sentence_list()
+
+        # Refresh the preview each second while it shows clock-driven fields
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(1000)
+        self._clock_timer.timeout.connect(self._on_clock_tick)
+        self._clock_timer.start()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -43,6 +51,18 @@ class FieldsTab(QWidget):
         self._sentence_label = QLabel("Select a sentence to edit its fields.")
         self._sentence_label.setStyleSheet("font-weight: bold; font-size: 13px;")
         right_layout.addWidget(self._sentence_label)
+
+        self._clock_cb = QCheckBox(
+            "Use computer clock (UTC) for time and date fields"
+        )
+        self._clock_cb.setToolTip(
+            "When checked, utc_time (and date / day / month / year / local zone\n"
+            "where the sentence has them) are filled from this computer's clock\n"
+            "every time the sentence is sent. Uncheck to send the values typed below."
+        )
+        self._clock_cb.toggled.connect(self._on_clock_toggled)
+        self._clock_cb.hide()
+        right_layout.addWidget(self._clock_cb)
 
         # Standard fields table
         self._fields_table = QTableWidget(0, 4)
@@ -112,6 +132,18 @@ class FieldsTab(QWidget):
     def refresh(self) -> None:
         """Call when sentences list changes."""
         self._load_sentence_list()
+        if not any(c is self._current_cfg for c in self._config.sentences):
+            self._clear_editor()
+
+    def _clear_editor(self) -> None:
+        self._current_cfg = None
+        self._sentence_label.setText("Select a sentence to edit its fields.")
+        self._clock_cb.hide()
+        self._fields_table.setRowCount(0)
+        self._std_preview_label.setText("")
+        self._custom_group.hide()
+        self._fields_table.show()
+        self._std_preview_group.show()
 
     def _on_sentence_selected(self, current: QListWidgetItem, previous) -> None:
         if not current:
@@ -124,6 +156,14 @@ class FieldsTab(QWidget):
                f" — {SENTENCE_LOOKUP[cfg.sentence_id].description}"
                if cfg.sentence_id in SENTENCE_LOOKUP else "")
         )
+
+        s_def = SENTENCE_LOOKUP.get(cfg.sentence_id)
+        has_clock = (not cfg.is_custom and s_def is not None
+                     and sentence_uses_clock(f.name for f in s_def.fields))
+        self._clock_cb.setVisible(has_clock)
+        self._clock_cb.blockSignals(True)
+        self._clock_cb.setChecked(cfg.use_system_time)
+        self._clock_cb.blockSignals(False)
 
         if cfg.is_custom:
             self._fields_table.hide()
@@ -169,8 +209,16 @@ class FieldsTab(QWidget):
             self._fields_table.setItem(row, 2, units_item)
 
             current_value = cfg.fields.get(field_def.name, field_def.default)
+            clock_driven = cfg.use_system_time and field_def.name in CLOCK_FIELDS
 
-            if field_def.choices:
+            if clock_driven:
+                # Show the stored value but lock it; the clock supplies the real one
+                value_item = QTableWidgetItem(current_value)
+                value_item.setFlags(value_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                value_item.setForeground(self.palette().placeholderText())
+                value_item.setToolTip("Set from the computer clock")
+                self._fields_table.setItem(row, 3, value_item)
+            elif field_def.choices:
                 combo = QComboBox()
                 combo.addItems(field_def.choices)
                 if current_value in field_def.choices:
@@ -191,7 +239,7 @@ class FieldsTab(QWidget):
     def _on_field_value_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 3:
             return
-        cfg = getattr(self, "_current_cfg", None)
+        cfg = self._current_cfg
         if not cfg or cfg.is_custom:
             return
         row = item.row()
@@ -199,18 +247,30 @@ class FieldsTab(QWidget):
         if not field_name_item:
             return
         field_name = field_name_item.text()
-        cfg.fields[field_name] = item.text()
+        cfg.fields = {**cfg.fields, field_name: item.text()}  # replace, not mutate (thread safety)
         self._update_std_preview(cfg)
 
     def _on_combo_changed(self, field_name: str, value: str) -> None:
-        cfg = getattr(self, "_current_cfg", None)
+        cfg = self._current_cfg
         if cfg and not cfg.is_custom:
-            cfg.fields[field_name] = value
+            cfg.fields = {**cfg.fields, field_name: value}  # replace, not mutate (thread safety)
+            self._update_std_preview(cfg)
+
+    def _on_clock_toggled(self, checked: bool) -> None:
+        cfg = self._current_cfg
+        if cfg and not cfg.is_custom:
+            cfg.use_system_time = checked
+            self._load_fields(cfg)
+
+    def _on_clock_tick(self) -> None:
+        cfg = self._current_cfg
+        if (cfg and not cfg.is_custom and cfg.use_system_time
+                and self.isVisible() and self._clock_cb.isVisible()):
             self._update_std_preview(cfg)
 
     def _update_std_preview(self, cfg: NmeaSentenceConfig) -> None:
         try:
-            raw = self._engine._build_raw(cfg).strip()
+            raw = self._engine.build_raw(cfg).strip()
             self._std_preview_label.setText(raw)
         except Exception as e:
             self._std_preview_label.setText(f"[Preview error: {e}]")
@@ -220,14 +280,14 @@ class FieldsTab(QWidget):
     # -----------------------------------------------------------------------
 
     def _on_custom_template_changed(self) -> None:
-        cfg = getattr(self, "_current_cfg", None)
+        cfg = self._current_cfg
         if cfg and cfg.is_custom:
             cfg.custom_template = self._custom_template_edit.toPlainText().strip()
             self._update_custom_preview(cfg)
 
     def _update_custom_preview(self, cfg: NmeaSentenceConfig) -> None:
         try:
-            raw = self._engine._build_raw(cfg).strip()
+            raw = self._engine.build_raw(cfg).strip()
             self._preview_label.setText(raw)
         except Exception as e:
             self._preview_label.setText(f"[Preview error: {e}]")

@@ -85,7 +85,9 @@ class Scheduler:
         with self._lock:
             s = self._sentences.get(sentence_key)
             if s:
-                s.output_ids = output_ids
+                # Copy so later edits to the caller's list can't change it
+                # while the scheduler thread is iterating it
+                s.output_ids = list(output_ids)
 
     def set_enabled(self, sentence_key: str, enabled: bool) -> None:
         """Enable or disable a scheduled sentence."""

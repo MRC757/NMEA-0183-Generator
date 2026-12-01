@@ -12,8 +12,14 @@ import os
 import pytest
 
 # Must create QApplication before importing PySide6 widgets
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetItem
 from PySide6.QtCore import Qt
+
+
+def _name_item(editor, row: int) -> QTableWidgetItem:
+    item = editor._field_table.item(row, 0)
+    assert item is not None
+    return item
 
 # One QApplication for all tests in this module
 @pytest.fixture(scope="module")
@@ -192,10 +198,34 @@ class TestCustomSentenceEditorDialog:
 
     def test_import_populates_fields(self, app):
         editor = CustomSentenceEditor()
+        editor._import_edit.setText("$GPGLL,4807.038,N,01131.000,E,123519,A,A*48")
+        editor._do_import()
+        assert editor._sentence_id_edit.text() == "GLL"
+        assert editor._field_table.rowCount() == 7
+        editor.close()
+
+    def test_import_checksum_mismatch_yes_imports(self, app, monkeypatch):
+        monkeypatch.setattr(
+            "ui.dialogs.custom_sentence_editor.QMessageBox.question",
+            lambda *a, **kw: QMessageBox.StandardButton.Yes,
+        )
+        editor = CustomSentenceEditor()
         editor._import_edit.setText("$GPGLL,4807.038,N,01131.000,E,123519,A,A*7F")
         editor._do_import()
         assert editor._sentence_id_edit.text() == "GLL"
         assert editor._field_table.rowCount() == 7
+        editor.close()
+
+    def test_import_checksum_mismatch_no_keeps_editor(self, app, monkeypatch):
+        monkeypatch.setattr(
+            "ui.dialogs.custom_sentence_editor.QMessageBox.question",
+            lambda *a, **kw: QMessageBox.StandardButton.No,
+        )
+        editor = CustomSentenceEditor()
+        before = editor._sentence_id_edit.text()
+        editor._import_edit.setText("$GPGLL,4807.038,N,01131.000,E,123519,A,A*7F")
+        editor._do_import()
+        assert editor._sentence_id_edit.text() == before
         editor.close()
 
     def test_import_bad_sentence_shows_no_crash(self, app, monkeypatch):
@@ -222,25 +252,25 @@ class TestCustomSentenceEditorDialog:
         while editor._field_table.rowCount() < 2:
             editor._add_field()
         # Set distinct names
-        editor._field_table.item(0, 0).setText("alpha")
-        editor._field_table.item(1, 0).setText("beta")
+        _name_item(editor, 0).setText("alpha")
+        _name_item(editor, 1).setText("beta")
         # Select row 1 and move up
         editor._field_table.selectRow(1)
         editor._move_up()
-        assert editor._field_table.item(0, 0).text() == "beta"
-        assert editor._field_table.item(1, 0).text() == "alpha"
+        assert _name_item(editor, 0).text() == "beta"
+        assert _name_item(editor, 1).text() == "alpha"
         editor.close()
 
     def test_move_down_swap(self, app):
         editor = CustomSentenceEditor()
         while editor._field_table.rowCount() < 2:
             editor._add_field()
-        editor._field_table.item(0, 0).setText("first")
-        editor._field_table.item(1, 0).setText("second")
+        _name_item(editor, 0).setText("first")
+        _name_item(editor, 1).setText("second")
         editor._field_table.selectRow(0)
         editor._move_down()
-        assert editor._field_table.item(0, 0).text() == "second"
-        assert editor._field_table.item(1, 0).text() == "first"
+        assert _name_item(editor, 0).text() == "second"
+        assert _name_item(editor, 1).text() == "first"
         editor.close()
 
     def test_result_fields_match_table(self, app):

@@ -93,7 +93,10 @@
     {
       "label": "🗑  Clear Config File",
       "type": "shell",
-      "command": "if exist nmea_tool_config.json del nmea_tool_config.json && echo Config cleared",
+      "command": "del /q \"%USERPROFILE%\\.nmea_tool\\nmea_tool_config.json\" \"%USERPROFILE%\\.nmea_tool\\app_state.json\" 2>nul & echo Config cleared",
+      "options": {
+        "shell": { "executable": "cmd.exe", "args": ["/d", "/c"] }
+      },
       "group": "build",
       "presentation": {
         "reveal": "always",

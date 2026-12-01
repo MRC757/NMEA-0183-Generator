@@ -158,7 +158,9 @@ class UdpManager:
 
     def close_all(self) -> None:
         """Close all UDP endpoints."""
-        for eid in list(self._send_sockets.keys()) + list(self._recv_sockets.keys()):
+        with self._lock:
+            eids = set(self._send_sockets) | set(self._recv_sockets)
+        for eid in eids:
             self.close(eid)
 
     def send(self, endpoint_id: str, sentence: str) -> bool:
@@ -182,7 +184,9 @@ class UdpManager:
 
     def send_to_all(self, sentence: str) -> None:
         """Broadcast a sentence to all open send sockets."""
-        for eid in list(self._send_sockets.keys()):
+        with self._lock:
+            eids = list(self._send_sockets)
+        for eid in eids:
             self.send(eid, sentence)
 
     def get_status(self, endpoint_id: str) -> Optional[UdpStatus]:

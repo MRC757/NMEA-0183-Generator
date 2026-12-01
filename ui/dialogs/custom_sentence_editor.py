@@ -521,7 +521,7 @@ class CustomSentenceEditor(QDialog):
             return item.text() if item else ""
 
         widget = self._field_table.cellWidget(row, self.COL_TYPE)
-        ftype = widget.currentText() if widget else FIELD_TYPE_TEXT
+        ftype = widget.currentText() if isinstance(widget, QComboBox) else FIELD_TYPE_TEXT
 
         return FieldRow(
             name        = cell(self.COL_NAME),
@@ -537,7 +537,7 @@ class CustomSentenceEditor(QDialog):
         self._field_table.setItem(row, self.COL_NAME,    QTableWidgetItem(fr.name))
         self._field_table.setItem(row, self.COL_DESC,    QTableWidgetItem(fr.description))
         widget = self._field_table.cellWidget(row, self.COL_TYPE)
-        if widget:
+        if isinstance(widget, QComboBox):
             widget.setCurrentText(fr.field_type)
         self._field_table.setItem(row, self.COL_VALUE,   QTableWidgetItem(fr.value))
         self._field_table.setItem(row, self.COL_UNITS,   QTableWidgetItem(fr.units))
@@ -601,7 +601,6 @@ class CustomSentenceEditor(QDialog):
 
         self._field_table.blockSignals(True)
         self._field_table.setRowCount(0)
-        self._field_rows.clear()
 
         for i, val in enumerate(parsed["fields"]):
             fr = FieldRow(
@@ -610,7 +609,6 @@ class CustomSentenceEditor(QDialog):
                 value=val,
                 field_type=FIELD_TYPE_TEXT,
             )
-            self._field_rows.append(fr)
             self._insert_table_row(fr)
 
         self._field_table.blockSignals(False)

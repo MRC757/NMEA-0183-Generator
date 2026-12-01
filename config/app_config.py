@@ -6,18 +6,33 @@ All user settings (ports, sentences, rates, theme) are stored here.
 
 import json
 import os
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, asdict
 from pathlib import Path
 from typing import List, Dict
 
 
-def _default_config_path() -> str:
-    config_dir = Path.home() / ".nmea_tool"
-    config_dir.mkdir(exist_ok=True)
-    return str(config_dir / "nmea_tool_config.json")
+APP_DIR = Path.home() / ".nmea_tool"
+APP_DIR.mkdir(exist_ok=True)
+
+CONFIG_FILE = str(APP_DIR / "nmea_tool_config.json")   # Default config location
+STATE_FILE = str(APP_DIR / "app_state.json")           # Last/recent config paths
+MAX_RECENT_FILES = 8
 
 
-CONFIG_FILE = _default_config_path()
+def _atomic_write_json(path: str, data) -> None:
+    """Write JSON to a temp file then replace, so a crash can't corrupt it."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, target)
+
+
+def _build(cls, data: dict):
+    """Construct a dataclass from a dict, ignoring keys it doesn't define."""
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in names})
 
 
 @dataclass
@@ -44,6 +59,12 @@ class UdpEndpointConfig:
 
 @dataclass
 class NmeaSentenceConfig:
+    """
+    One active sentence. The scheduler thread reads these while the UI edits
+    them, so UI code must *replace* ``fields`` and ``outputs`` with new
+    objects (``cfg.fields = {**cfg.fields, name: value}``) instead of
+    mutating them in place.
+    """
     sentence_id: str = ""        # e.g. "GGA", "RMC", or custom
     talker_id: str = "GP"        # e.g. "GP", "GN", "II"
     enabled: bool = False
@@ -52,6 +73,7 @@ class NmeaSentenceConfig:
     outputs: List[str] = field(default_factory=list)       # Output IDs to route to
     is_custom: bool = False       # True = user-defined non-standard sentence
     custom_template: str = ""     # Raw template string for custom sentences
+    use_system_time: bool = True  # Fill time/date fields from the computer clock
 
     @property
     def scheduler_key(self) -> str:
@@ -82,24 +104,27 @@ class AppConfig:
 
     @staticmethod
     def load(path: str = CONFIG_FILE) -> "AppConfig":
-        """Load config from JSON file, or return defaults if not found."""
+        """Load config from JSON file, or return defaults if missing/invalid."""
         if not os.path.exists(path):
             return AppConfig()
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return AppConfig._from_dict(data)
+            return AppConfig.load_file(path)
         except Exception as e:
             print(f"[Config] Failed to load config: {e}. Using defaults.")
             return AppConfig()
 
+    @staticmethod
+    def load_file(path: str) -> "AppConfig":
+        """Load config from JSON file. Raises on missing or invalid file."""
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Not an NMEA Tool configuration file.")
+        return AppConfig._from_dict(data)
+
     def save(self, path: str = CONFIG_FILE) -> None:
-        """Save current config to JSON file."""
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self._to_dict(), f, indent=2)
-        except Exception as e:
-            print(f"[Config] Failed to save config: {e}")
+        """Save current config to JSON file. Raises OSError on failure."""
+        _atomic_write_json(path, self._to_dict())
 
     def _to_dict(self) -> dict:
         return asdict(self)
@@ -114,15 +139,68 @@ class AppConfig:
         config.window_y = data.get("window_y", 100)
 
         config.com_ports = [
-            ComPortConfig(**p) for p in data.get("com_ports", [])
+            _build(ComPortConfig, p) for p in data.get("com_ports", [])
         ]
         config.udp_endpoints = [
-            UdpEndpointConfig(**u) for u in data.get("udp_endpoints", [])
+            _build(UdpEndpointConfig, u) for u in data.get("udp_endpoints", [])
         ]
         config.sentences = [
-            NmeaSentenceConfig(**s) for s in data.get("sentences", [])
+            _build(NmeaSentenceConfig, s) for s in data.get("sentences", [])
         ]
         mon = data.get("monitor", {})
-        config.monitor = MonitorFilterConfig(**mon) if mon else MonitorFilterConfig()
+        config.monitor = _build(MonitorFilterConfig, mon) if mon else MonitorFilterConfig()
 
         return config
+
+
+@dataclass
+class AppState:
+    """
+    Application-level state kept separately from any one configuration file:
+    which config file was last used and the recent-files list.
+    """
+    last_config_path: str = ""
+    recent_files: List[str] = field(default_factory=list)
+    close_to_tray: bool = True    # Window close button hides to tray vs. quits
+
+    @staticmethod
+    def load(path: str = STATE_FILE) -> "AppState":
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return AppState(
+                last_config_path=str(data.get("last_config_path", "")),
+                recent_files=[str(p) for p in data.get("recent_files", [])],
+                close_to_tray=bool(data.get("close_to_tray", True)),
+            )
+        except (OSError, ValueError, AttributeError):
+            return AppState()
+
+    def save(self, path: str = STATE_FILE) -> None:
+        try:
+            _atomic_write_json(path, asdict(self))
+        except OSError as e:
+            print(f"[Config] Failed to save app state: {e}")
+
+    def startup_config_path(self) -> str:
+        """Config file to open at launch: last used if it still exists."""
+        if self.last_config_path and os.path.exists(self.last_config_path):
+            return self.last_config_path
+        return CONFIG_FILE
+
+    def set_current(self, path: str) -> None:
+        """Record path as the current config and move it to the top of recents."""
+        path = os.path.abspath(path)
+        self.last_config_path = path
+        norm = os.path.normcase(path)
+        self.recent_files = [
+            p for p in self.recent_files if os.path.normcase(p) != norm
+        ]
+        self.recent_files.insert(0, path)
+        del self.recent_files[MAX_RECENT_FILES:]
+
+    def remove_recent(self, path: str) -> None:
+        norm = os.path.normcase(os.path.abspath(path))
+        self.recent_files = [
+            p for p in self.recent_files if os.path.normcase(p) != norm
+        ]

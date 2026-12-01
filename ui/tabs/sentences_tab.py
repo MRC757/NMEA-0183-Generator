@@ -133,9 +133,13 @@ class SentencesTab(QWidget):
         text = text.lower()
         for i in range(self._tree.topLevelItemCount()):
             cat_item = self._tree.topLevelItem(i)
+            if cat_item is None:
+                continue
             cat_visible = False
             for j in range(cat_item.childCount()):
                 child = cat_item.child(j)
+                if child is None:
+                    continue
                 match = text in child.text(0).lower()
                 child.setHidden(not match)
                 if match:
@@ -161,13 +165,13 @@ class SentencesTab(QWidget):
         enabled_cb = QCheckBox()
         enabled_cb.setChecked(cfg.enabled)
         enabled_cb.setStyleSheet("margin-left: 10px;")
-        enabled_cb.stateChanged.connect(lambda state, r=row: self._on_enabled_changed(r, state))
+        enabled_cb.stateChanged.connect(lambda state, c=cfg: self._on_enabled_changed(c, state))
         self._active_table.setCellWidget(row, 0, enabled_cb)
 
         talker_edit = QLineEdit(cfg.talker_id)
         talker_edit.setMaxLength(2)
         talker_edit.setFixedWidth(40)
-        talker_edit.textChanged.connect(lambda text, r=row: self._on_talker_changed(r, text))
+        talker_edit.textChanged.connect(lambda text, c=cfg: self._on_talker_changed(c, text))
         self._active_table.setCellWidget(row, 1, talker_edit)
 
         sentence_item = QTableWidgetItem(cfg.sentence_id)
@@ -180,7 +184,7 @@ class SentencesTab(QWidget):
         rate_spin.setDecimals(1)
         rate_spin.setSuffix(" Hz")
         rate_spin.setValue(cfg.rate_hz)
-        rate_spin.valueChanged.connect(lambda val, r=row: self._on_rate_changed(r, val))
+        rate_spin.valueChanged.connect(lambda val, c=cfg: self._on_rate_changed(c, val))
         self._active_table.setCellWidget(row, 3, rate_spin)
 
         outputs_item = QTableWidgetItem(", ".join(cfg.outputs))
@@ -193,7 +197,7 @@ class SentencesTab(QWidget):
         self._active_table.setItem(row, 5, custom_item)
 
         # Store cfg reference in row
-        self._active_table.item(row, 2).setData(Qt.ItemDataRole.UserRole, cfg)
+        sentence_item.setData(Qt.ItemDataRole.UserRole, cfg)
 
     def _add_selected_sentence(self) -> None:
         sid = getattr(self, "_selected_sentence_id", None)
@@ -248,7 +252,7 @@ class SentencesTab(QWidget):
             cfg.custom_template = updated.custom_template
             # Refresh the row display (col 1 is a QLineEdit widget, not an item)
             talker_widget = self._active_table.cellWidget(row, 1)
-            if talker_widget:
+            if isinstance(talker_widget, QLineEdit):
                 talker_widget.setText(cfg.talker_id)
             sentence_item = self._active_table.item(row, 2)
             if sentence_item:
@@ -264,18 +268,22 @@ class SentencesTab(QWidget):
             reverse=True
         )
         for row in rows:
-            cfg = self._active_table.item(row, 2).data(Qt.ItemDataRole.UserRole)
-            if cfg in self._config.sentences:
-                self._config.sentences.remove(cfg)
-                self._engine.remove_sentence(cfg)
+            cfg = self._get_cfg(row)
+            # Remove by identity: two sentences with equal values are distinct
+            for i, c in enumerate(self._config.sentences):
+                if c is cfg:
+                    del self._config.sentences[i]
+                    self._engine.remove_sentence(cfg)
+                    break
             self._active_table.removeRow(row)
         if rows:
+            self._selected_cfg = None
             self.sentences_changed.emit()
 
     def _send_now(self) -> None:
         rows = set(i.row() for i in self._active_table.selectedItems())
         for row in rows:
-            cfg = self._active_table.item(row, 2).data(Qt.ItemDataRole.UserRole)
+            cfg = self._get_cfg(row)
             if cfg:
                 self._engine.send_now(cfg)
 
@@ -294,22 +302,19 @@ class SentencesTab(QWidget):
     # Cell change handlers
     # -----------------------------------------------------------------------
 
-    def _on_enabled_changed(self, row: int, state: int) -> None:
-        cfg = self._get_cfg(row)
-        if cfg:
-            cfg.enabled = (Qt.CheckState(state) == Qt.CheckState.Checked)
-            self._engine.set_sentence_enabled(cfg, cfg.enabled)
+    # Handlers receive the config object bound when the row was created, so
+    # they stay correct after rows above are removed.
 
-    def _on_talker_changed(self, row: int, text: str) -> None:
-        cfg = self._get_cfg(row)
-        if cfg:
-            cfg.talker_id = text.upper()
+    def _on_enabled_changed(self, cfg: NmeaSentenceConfig, state: int) -> None:
+        cfg.enabled = (Qt.CheckState(state) == Qt.CheckState.Checked)
+        self._engine.set_sentence_enabled(cfg, cfg.enabled)
 
-    def _on_rate_changed(self, row: int, value: float) -> None:
-        cfg = self._get_cfg(row)
-        if cfg:
-            cfg.rate_hz = value
-            self._engine.update_sentence_rate(cfg, value)
+    def _on_talker_changed(self, cfg: NmeaSentenceConfig, text: str) -> None:
+        cfg.talker_id = text.upper()
+
+    def _on_rate_changed(self, cfg: NmeaSentenceConfig, value: float) -> None:
+        cfg.rate_hz = value
+        self._engine.update_sentence_rate(cfg, value)
 
     def _get_cfg(self, row: int) -> NmeaSentenceConfig | None:
         item = self._active_table.item(row, 2)
