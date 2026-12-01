@@ -14,7 +14,7 @@ from utils.theme import apply_theme
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("NMEA Tool")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationVersion("1.1.0")
     app.setOrganizationName("YourOrg")
 
     # Reopen the configuration file used last time (or the default one)
