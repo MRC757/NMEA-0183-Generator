@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QGraphicsPolygonItem, QGraphicsSimpleTextItem, QGraphicsItem,
     QGraphicsSceneContextMenuEvent, QGraphicsSceneMouseEvent,
 )
+from PySide6.QtGui import QContextMenuEvent
 
 from core.map_data import MapData, MAP_BBOX, mercator_y, unproject
 
@@ -47,6 +48,7 @@ THEMES: Dict[str, Dict[str, str]] = {
         "route": "#d0312d", "wp_fill": "#ffffff", "wp_text": "#202020",
         "ship": "#1b5e20", "trail": "#2e7d32", "target": "#d0312d",
         "outside": "#d9d9d9",
+        "ais_a": "#7b1fa2", "ais_b": "#00838f", "ais_static": "#6d4c41",
     },
     "dark": {
         "water": "#14202c", "land": "#2b2f35", "coast": "#7d8d9c",
@@ -54,12 +56,15 @@ THEMES: Dict[str, Dict[str, str]] = {
         "route": "#ff6b5e", "wp_fill": "#202428", "wp_text": "#e8e8e8",
         "ship": "#7cdc84", "trail": "#5fbf69", "target": "#ff6b5e",
         "outside": "#101010",
+        "ais_a": "#e1a6ff", "ais_b": "#5fd7e0", "ais_static": "#d7b49e",
     },
 }
 
 Z = {"land": 0, "lakes": 1, "rivers": 2, "states": 3, "borders": 4,
-     "coastline": 5, "trail": 9, "route": 10, "target": 11, "waypoint": 20,
-     "ship": 30}
+     "coastline": 5, "trail": 9, "route": 10, "target": 11, "ais_vector": 14,
+     "ais": 15, "waypoint": 20, "ship": 30}
+
+AIS_VECTOR_MINUTES = 6.0      # course/speed vector length shown on AIS contacts
 
 
 def to_scene(lat: float, lon: float) -> QPointF:
@@ -126,6 +131,69 @@ class WaypointItem(QGraphicsEllipseItem):
 
 
 # ---------------------------------------------------------------------------
+# AIS contact item
+# ---------------------------------------------------------------------------
+
+class AisItem(QGraphicsPolygonItem):
+    """AIS contact symbol: triangle (under way), circle (anchored), square (moored)."""
+
+    def __init__(self, view: "MapView", mmsi: int):
+        super().__init__()
+        self._view = view
+        self.mmsi = mmsi
+        self.setFlags(
+            QGraphicsItem.GraphicsItemFlag.ItemIsMovable
+            | QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations
+        )
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setZValue(Z["ais"])
+        self.label = QGraphicsSimpleTextItem("", self)
+        f = QFont()
+        f.setPointSize(7)
+        self.label.setFont(f)
+        self.label.setPos(9, -6)
+        self.label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._shape_key = None
+        self._dragging = False
+
+    def set_symbol(self, status: str, ais_class: str) -> None:
+        key = (status, ais_class)
+        if key == self._shape_key:
+            return
+        self._shape_key = key
+        if status == "moored":
+            pts = [(-5, -5), (5, -5), (5, 5), (-5, 5)]
+        elif status == "anchored":
+            pts = [(6 * math.cos(a), 6 * math.sin(a))
+                   for a in (i * math.pi / 6 for i in range(12))]
+        elif ais_class == "B":
+            pts = [(0, -9), (5, 6), (-5, 6)]
+        else:
+            pts = [(0, -12), (7, 8), (-7, 8)]
+        self.setPolygon(QPolygonF([QPointF(x, y) for x, y in pts]))
+
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        super().mouseReleaseEvent(event)
+        if self._dragging:
+            self._dragging = False
+            lat, lon = from_scene(self.scenePos())
+            self._view.ais_moved.emit(self.mmsi, lat, lon)
+
+    def mouseDoubleClickEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        self._view.ais_activated.emit(self.mmsi)
+        event.accept()
+
+    def contextMenuEvent(self, event: QGraphicsSceneContextMenuEvent) -> None:
+        self._view.ais_menu.emit(self.mmsi, event.screenPos())
+        event.accept()
+
+
+# ---------------------------------------------------------------------------
 # Map view
 # ---------------------------------------------------------------------------
 
@@ -136,6 +204,10 @@ class MapView(QGraphicsView):
     waypoint_menu = Signal(int, QPoint)             # index, global position
     view_changed = Signal()                         # zoom or pan
     cursor_moved = Signal(float, float)             # lat, lon under the mouse
+    map_menu = Signal(float, float, QPoint)         # right-click on empty map
+    ais_moved = Signal(int, float, float)           # mmsi, lat, lon (dragged)
+    ais_menu = Signal(int, QPoint)                  # mmsi, global position
+    ais_activated = Signal(int)                     # mmsi (double-clicked)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -184,6 +256,10 @@ class MapView(QGraphicsView):
         self._ship_item.setZValue(Z["ship"])
         self._ship_item.setVisible(False)
         self._scene.addItem(self._ship_item)
+
+        self._ais_items: Dict[int, AisItem] = {}
+        self._ais_vectors: Dict[int, QGraphicsPathItem] = {}
+        self._ais_selected: Optional[int] = None
 
         self._press_pos: Optional[QPoint] = None
         self._press_on_item = False
@@ -345,7 +421,7 @@ class MapView(QGraphicsView):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._press_pos = event.position().toPoint()
         item = self.itemAt(self._press_pos)
-        self._press_on_item = isinstance(item, (WaypointItem, QGraphicsSimpleTextItem))
+        self._press_on_item = isinstance(item, (WaypointItem, AisItem, QGraphicsSimpleTextItem))
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -358,6 +434,18 @@ class MapView(QGraphicsView):
                 if MAP_BBOX[1] <= lat <= MAP_BBOX[3] and MAP_BBOX[0] <= lon <= MAP_BBOX[2]:
                     self.map_clicked.emit(lat, lon)
         self._press_pos = None
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        item = self.itemAt(event.pos())
+        if isinstance(item, (WaypointItem, AisItem)) or (
+                isinstance(item, QGraphicsSimpleTextItem)
+                and isinstance(item.parentItem(), (WaypointItem, AisItem))):
+            super().contextMenuEvent(event)       # the item shows its own menu
+            return
+        lat, lon = from_scene(self.mapToScene(event.pos()))
+        if MAP_BBOX[1] <= lat <= MAP_BBOX[3] and MAP_BBOX[0] <= lon <= MAP_BBOX[2]:
+            self.map_menu.emit(lat, lon, event.globalPos())
+        event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         super().mouseMoveEvent(event)
@@ -433,6 +521,58 @@ class MapView(QGraphicsView):
         if self._trail_pts:
             path.addPolygon(QPolygonF(list(self._trail_pts)))
         self._trail_item.setPath(path)
+
+    # --- AIS contacts ---------------------------------------------------------------
+
+    def set_ais(self, contacts) -> None:
+        """
+        contacts: iterable of objects with mmsi, lat, lon, cog, sog, status,
+        ais_class, name. Items are reused, so this is cheap to call every tick.
+        """
+        from core.ais_sim import rhumb_destination
+        t = self._theme
+        seen = set()
+        for c in contacts:
+            seen.add(c.mmsi)
+            item = self._ais_items.get(c.mmsi)
+            if item is None:
+                item = AisItem(self, c.mmsi)
+                self._scene.addItem(item)
+                self._ais_items[c.mmsi] = item
+                vec = QGraphicsPathItem()
+                vec.setZValue(Z["ais_vector"])
+                vec.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                self._scene.addItem(vec)
+                self._ais_vectors[c.mmsi] = vec
+            item.set_symbol(c.status, c.ais_class)
+            if not item._dragging:
+                item.setPos(to_scene(c.lat, c.lon))
+            moving = c.status == "underway"
+            item.setRotation(c.cog if moving else 0.0)
+            color = t["ais_static"] if not moving else (t["ais_b"] if c.ais_class == "B" else t["ais_a"])
+            width = 2.5 if c.mmsi == self._ais_selected else 1.5
+            item.setPen(_cosmetic(color, width))
+            item.setBrush(QBrush(QColor(t["water"])))
+            item.label.setText(c.name or str(c.mmsi))
+            item.label.setBrush(QBrush(QColor(t["wp_text"])))
+            item.label.setRotation(-item.rotation())       # keep the name upright
+            item.setToolTip(f"{c.name or '(no name)'}\nMMSI {c.mmsi} · Class {c.ais_class}\n"
+                            f"{c.status} · {c.sog:.1f} kn · {c.cog:.1f}°")
+            vec = self._ais_vectors[c.mmsi]
+            path = QPainterPath()
+            if moving and c.sog > 0 and not item._dragging:
+                end = rhumb_destination(c.lat, c.lon, c.cog, c.sog * AIS_VECTOR_MINUTES / 60.0)
+                path.moveTo(to_scene(c.lat, c.lon))
+                path.lineTo(to_scene(*end))
+            vec.setPath(path)
+            vec.setPen(_cosmetic(color, 1.2, Qt.PenStyle.DashLine))
+        for mmsi in list(self._ais_items):
+            if mmsi not in seen:
+                self._scene.removeItem(self._ais_items.pop(mmsi))
+                self._scene.removeItem(self._ais_vectors.pop(mmsi))
+
+    def select_ais(self, mmsi: Optional[int]) -> None:
+        self._ais_selected = mmsi
 
     # --- frame --------------------------------------------------------------------
 

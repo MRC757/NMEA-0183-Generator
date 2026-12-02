@@ -19,7 +19,7 @@ from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QItemSelectionMo
 from PySide6.QtGui import QColor
 
 from config.app_config import AppConfig, ComPortConfig, UdpEndpointConfig
-from core.udp_manager import UdpManager
+from core.udp_manager import UdpManager, is_local_host
 
 W = TypeVar("W", bound=QWidget)
 
@@ -28,12 +28,18 @@ PARITY_KEYS = ["N", "E", "O", "M", "S"]
 # COM table columns
 COM_ENABLED, COM_PORT, COM_BAUD, COM_PARITY, COM_STOP, COM_LABEL = range(6)
 # UDP table columns
-UDP_ENABLED, UDP_HOST, UDP_PORT, UDP_LOCAL, UDP_SEND, UDP_RECV, UDP_LABEL = range(7)
+(UDP_ENABLED, UDP_HOST, UDP_PORT, UDP_LOCAL, UDP_SEND, UDP_RECV, UDP_LISTEN,
+ UDP_LABEL) = range(8)
+
+LOCAL_RECV_TIP = ("This endpoint is on this computer. To receive from it, set a\n"
+                  "Listen Port different from the Remote Port; listening on the\n"
+                  "Remote Port would share the ECDIS's port.")
 
 
 class ConnectionsTab(QWidget):
 
     connections_changed = Signal()  # emitted after Apply Changes restarts the engine
+    routing_changed = Signal()      # sentence outputs changed (Same-PC ECDIS setup)
 
     # Baud-rate detection runs on a worker thread; it reports back through
     # these signals, which Qt delivers on the UI thread (queued connection).
@@ -92,9 +98,10 @@ class ConnectionsTab(QWidget):
         udp_group = QGroupBox("UDP Endpoints (Perle / Network)")
         udp_layout = QVBoxLayout(udp_group)
 
-        self._udp_table = QTableWidget(0, 7)
+        self._udp_table = QTableWidget(0, 8)
         self._udp_table.setHorizontalHeaderLabels(
-            ["Enabled", "Host / IP", "Remote Port", "Local Port", "Send", "Receive", "Label"]
+            ["Enabled", "Host / IP", "Remote Port", "Local Port", "Send", "Receive",
+             "Listen Port", "Label"]
         )
         self._udp_table.horizontalHeader().setSectionResizeMode(
             UDP_HOST, QHeaderView.ResizeMode.Stretch
@@ -107,10 +114,21 @@ class ConnectionsTab(QWidget):
         self._udp_add_btn.clicked.connect(self._add_udp_endpoint)
         self._udp_remove_btn = QPushButton("− Remove Selected")
         self._udp_remove_btn.clicked.connect(self._remove_udp_endpoint)
+        self._ecdis_btn = QPushButton("🖥 Same-PC ECDIS…")
+        self._ecdis_btn.setToolTip(
+            "Send to an ECDIS program running on this computer over the\n"
+            "network loopback (127.0.0.1), with a check that it is listening.")
+        self._ecdis_btn.clicked.connect(self._open_ecdis_setup)
         udp_btn_row.addWidget(self._udp_add_btn)
         udp_btn_row.addWidget(self._udp_remove_btn)
+        udp_btn_row.addWidget(self._ecdis_btn)
         udp_btn_row.addStretch()
         udp_layout.addLayout(udp_btn_row)
+        self._udp_warning = QLabel("")
+        self._udp_warning.setWordWrap(True)
+        self._udp_warning.setStyleSheet("color: #c0392b;")
+        self._udp_warning.hide()
+        udp_layout.addWidget(self._udp_warning)
         layout.addWidget(udp_group)
 
         # Apply / status row
@@ -212,6 +230,7 @@ class ConnectionsTab(QWidget):
         self._udp_table.setRowCount(0)
         for udp in self._config.udp_endpoints:
             self._add_udp_row(udp)
+        self._refresh_local_state()
         self._pending = False
 
     def _add_com_port(self) -> None:
@@ -315,6 +334,7 @@ class ConnectionsTab(QWidget):
     def _add_udp_endpoint(self) -> None:
         self._add_udp_row(UdpEndpointConfig())
         self._highlight_row(self._udp_table, self._udp_table.rowCount() - 1)
+        self._refresh_local_state()
         self._mark_pending()
 
     def _add_udp_row(self, udp: UdpEndpointConfig) -> None:
@@ -327,11 +347,14 @@ class ConnectionsTab(QWidget):
         enabled_cb.setStyleSheet("margin-left: 10px;")
         self._place(t, row, UDP_ENABLED, enabled_cb)
 
-        self._place(t, row, UDP_HOST, QLineEdit(udp.host))
+        host_edit = QLineEdit(udp.host)
+        host_edit.textChanged.connect(self._refresh_local_state)
+        self._place(t, row, UDP_HOST, host_edit)
 
         port_spin = QSpinBox()
         port_spin.setRange(1, 65535)
         port_spin.setValue(udp.port)
+        port_spin.valueChanged.connect(self._refresh_local_state)
         self._place(t, row, UDP_PORT, port_spin)
 
         local_port_spin = QSpinBox()
@@ -342,8 +365,10 @@ class ConnectionsTab(QWidget):
             "Local source port for outgoing UDP packets.\n"
             "Set to match the remote port so Perle devices always see\n"
             "the same source port across restarts.\n"
-            "0 = let the OS pick an ephemeral port."
+            "0 = let the OS pick an ephemeral port.\n"
+            "For a program on this PC, leave it on auto."
         )
+        local_port_spin.valueChanged.connect(self._refresh_local_state)
         self._place(t, row, UDP_LOCAL, local_port_spin)
 
         send_cb = QCheckBox()
@@ -355,6 +380,17 @@ class ConnectionsTab(QWidget):
         recv_cb.setChecked(udp.receive)
         recv_cb.setStyleSheet("margin-left: 10px;")
         self._place(t, row, UDP_RECV, recv_cb)
+
+        listen_spin = QSpinBox()
+        listen_spin.setRange(0, 65535)
+        listen_spin.setValue(udp.listen_port)
+        listen_spin.setSpecialValueText("same")    # 0 = listen on the Remote Port
+        listen_spin.setToolTip(
+            "Port to receive on when Receive is ticked.\n"
+            "'same' = the Remote Port (as in earlier versions).\n"
+            "For a program on this PC, use a different port that it sends to.")
+        listen_spin.valueChanged.connect(self._refresh_local_state)
+        self._place(t, row, UDP_LISTEN, listen_spin)
 
         self._place(t, row, UDP_LABEL, QLineEdit(udp.label))
 
@@ -399,9 +435,100 @@ class ConnectionsTab(QWidget):
                 local_port=self._cell(u, row, UDP_LOCAL, QSpinBox).value(),
                 send=self._cell(u, row, UDP_SEND, QCheckBox).isChecked(),
                 receive=self._cell(u, row, UDP_RECV, QCheckBox).isChecked(),
+                listen_port=self._cell(u, row, UDP_LISTEN, QSpinBox).value(),
                 label=self._cell(u, row, UDP_LABEL, QLineEdit).text(),
             ))
         self._config.udp_endpoints = udp_endpoints
+
+    # -----------------------------------------------------------------------
+    # Same-PC rules and setup
+    # -----------------------------------------------------------------------
+
+    def _refresh_local_state(self, *_args) -> None:
+        """Lock Receive on same-PC endpoints unless a separate Listen Port is
+        set, and warn about local ports that would clash with the ECDIS."""
+        u = self._udp_table
+        warnings = []
+        for row in range(u.rowCount()):
+            host = self._cell(u, row, UDP_HOST, QLineEdit).text().strip()
+            port = self._cell(u, row, UDP_PORT, QSpinBox).value()
+            local_port = self._cell(u, row, UDP_LOCAL, QSpinBox).value()
+            listen = self._cell(u, row, UDP_LISTEN, QSpinBox).value()
+            recv = self._cell(u, row, UDP_RECV, QCheckBox)
+            local = is_local_host(host)
+            unsafe_listen = local and listen in (0, port)
+            recv.blockSignals(True)
+            if unsafe_listen and recv.isChecked():
+                recv.setChecked(False)
+            recv.blockSignals(False)
+            recv.setEnabled(not unsafe_listen)
+            recv.setToolTip(LOCAL_RECV_TIP if local else "Receive NMEA from this endpoint")
+            if local and local_port == port:
+                warnings.append(f"Row {row + 1}: Local Port {local_port} equals the Remote "
+                                f"Port on this PC; it will be ignored (set it to auto).")
+            if local and listen == port:
+                warnings.append(f"Row {row + 1}: Listen Port {listen} equals the Remote Port "
+                                f"on this PC; choose a different port to receive.")
+        self._udp_warning.setText("⚠ " + "\n⚠ ".join(warnings) if warnings else "")
+        self._udp_warning.setVisible(bool(warnings))
+
+    def _open_ecdis_setup(self) -> None:
+        from PySide6.QtWidgets import QDialog
+        from ui.dialogs.ecdis_setup_dialog import EcdisSetupDialog, DEFAULT_NMEA_PORT
+        self.sync_to_config()
+        local = [u for u in self._config.udp_endpoints if is_local_host(u.host) and u.send]
+        nmea_port = local[0].port if local else DEFAULT_NMEA_PORT
+        ais_port = None
+        if local and self._config.ais.outputs:
+            for u in local:
+                eid = UdpManager.make_endpoint_id(u.host, u.port)
+                if eid in self._config.ais.outputs and u.port != nmea_port:
+                    ais_port = u.port
+        dlg = EcdisSetupDialog(self, nmea_port, ais_port, self._engine.bound_udp_ports())
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.apply_ecdis_setup(*dlg.result_ports())
+
+    def _ensure_local_endpoint(self, port: int, label: str) -> str:
+        for u in self._config.udp_endpoints:
+            if is_local_host(u.host) and u.port == port:
+                u.enabled, u.send, u.receive = True, True, False
+                if u.local_port == port:
+                    u.local_port = 0
+                if not u.label:
+                    u.label = label
+                return UdpManager.make_endpoint_id(u.host, u.port)
+        self._config.udp_endpoints.append(UdpEndpointConfig(
+            host="127.0.0.1", port=port, local_port=0, enabled=True,
+            send=True, receive=False, label=label))
+        return UdpManager.make_endpoint_id("127.0.0.1", port)
+
+    def apply_ecdis_setup(self, nmea_port: int, ais_port: int | None) -> None:
+        """
+        Create/enable send-only loopback endpoints for an ECDIS on this PC,
+        route every NMEA sentence to the NMEA port and AIS to the AIS port
+        (or the NMEA port), then apply (restarts the engine).
+        """
+        self.sync_to_config()
+        nmea_id = self._ensure_local_endpoint(nmea_port, "ECDIS NMEA (this PC)")
+        ais_id = (self._ensure_local_endpoint(ais_port, "ECDIS AIS (this PC)")
+                  if ais_port else nmea_id)
+
+        for cfg in self._config.sentences:
+            outs = [o for o in cfg.outputs if o != ais_id or ais_id == nmea_id]
+            if nmea_id not in outs:
+                outs.append(nmea_id)
+            cfg.outputs = outs
+        # AIS goes to exactly one ECDIS port on this PC (other outputs are kept)
+        local_ids = {UdpManager.make_endpoint_id(u.host, u.port)
+                     for u in self._config.udp_endpoints if is_local_host(u.host)}
+        ais = self._config.ais
+        ais.outputs = [o for o in ais.outputs if o not in local_ids] + [ais_id]
+
+        self._load_from_config()
+        self._apply_changes()
+        self.routing_changed.emit()
+        self._flash_status(f"✓ Sending to the ECDIS on this PC: NMEA UDP {nmea_port}"
+                           + (f", AIS UDP {ais_port}" if ais_port else ""))
 
     def _apply_changes(self) -> None:
         """Read table values back into config and restart the engine."""

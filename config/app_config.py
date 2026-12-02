@@ -53,8 +53,9 @@ class UdpEndpointConfig:
     local_port: int = 0      # Local source port for outgoing packets (0 = OS-assigned)
     enabled: bool = False
     send: bool = True
-    receive: bool = True
+    receive: bool = False    # Off by default: never share a port with an ECDIS on this PC
     label: str = ""
+    listen_port: int = 0     # Port to receive on (0 = same as the remote port)
 
 
 @dataclass
@@ -106,6 +107,36 @@ class ShipSimConfig:
 
 
 @dataclass
+class AisTargetConfig:
+    """One simulated AIS contact. lat/lon/cog/sog are its start values."""
+    mmsi: int = 0
+    name: str = ""
+    callsign: str = ""
+    ais_class: str = "A"           # "A" or "B"
+    ship_type: int = 70            # ITU ship type code (70 = cargo)
+    length_m: float = 100.0
+    beam_m: float = 18.0
+    status: str = "underway"       # underway | anchored | moored
+    lat: float = 0.0
+    lon: float = 0.0
+    cog: float = 0.0               # degrees true (also heading)
+    sog: float = 0.0               # knots
+    destination: str = ""
+    random: bool = False           # created by "Add random contacts"
+
+
+@dataclass
+class AisConfig:
+    """Simulated AIS traffic on the Map tab."""
+    enabled: bool = False                          # transmit AIS sentences
+    outputs: List[str] = field(default_factory=list)
+    random_count: int = 10
+    random_range_nm: float = 20.0
+    mmsi_base: int = 999000001                     # first MMSI for generated contacts
+    targets: List[AisTargetConfig] = field(default_factory=list)
+
+
+@dataclass
 class AppConfig:
     theme: str = "light"          # "light" or "dark"
     com_ports: List[ComPortConfig] = field(default_factory=list)
@@ -113,6 +144,7 @@ class AppConfig:
     sentences: List[NmeaSentenceConfig] = field(default_factory=list)
     monitor: MonitorFilterConfig = field(default_factory=MonitorFilterConfig)
     ship_sim: ShipSimConfig = field(default_factory=ShipSimConfig)
+    ais: AisConfig = field(default_factory=AisConfig)
     window_width: int = 1200
     window_height: int = 800
     window_x: int = 100
@@ -172,6 +204,12 @@ class AppConfig:
             for w in config.ship_sim.waypoints
             if isinstance(w, dict) and "lat" in w and "lon" in w
         ]
+        ais = data.get("ais", {})
+        if isinstance(ais, dict):
+            targets = ais.get("targets", [])
+            config.ais = _build(AisConfig, {k: v for k, v in ais.items() if k != "targets"})
+            config.ais.targets = [_build(AisTargetConfig, t) for t in targets
+                                  if isinstance(t, dict)]
 
         return config
 

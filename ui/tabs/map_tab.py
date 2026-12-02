@@ -11,6 +11,7 @@ heading, speed and the global water depth. Time comes from the PC clock.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal, QPoint, QTimer
@@ -18,15 +19,22 @@ from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QGroupBox, QPushButton, QLabel,
     QDoubleSpinBox, QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QMenu, QMessageBox, QGridLayout, QSplitter, QFrame,
+    QTabWidget, QCheckBox, QListWidget, QListWidgetItem, QSpinBox, QDialog,
 )
 
 from config.app_config import AppConfig
+from core.ais_sim import STATUS_UNDERWAY
+from core.udp_manager import UdpManager
 from core.map_data import load_map, default_map_path
 from core.ship_sim import (
     END_LOOP, END_REVERSE, END_STOP, FT_PER_M, FATHOMS_PER_M, ShipState,
     rhumb_bearing, rhumb_distance_nm,
 )
 from ui.widgets.map_view import MapView
+from ui.dialogs.ais_contact_dialog import AisContactDialog
+
+STATUS_LABELS = {"underway": "Under way", "anchored": "At anchor", "moored": "Moored"}
+STATUS_SHORT = {"underway": "Way", "anchored": "Anch", "moored": "Moor"}
 
 END_CHOICES = [
     (END_REVERSE, "Reverse and sail back"),
@@ -62,11 +70,24 @@ class MapTab(QWidget):
         self._load_settings()
         self._refresh_waypoints()
         self._engine.ship_state_changed.connect(self.on_ship_state)
+        self._engine.ais_changed.connect(self._on_ais_changed)
         self.on_ship_state(self._engine.ship_sim.state)
+        self.refresh_ais_outputs()
+        self._ais_table_dirty = True
+        self._ais_rows: List[int] = []
+        self._ais_table_timer = QTimer(self)
+        self._ais_table_timer.setInterval(1000)
+        self._ais_table_timer.timeout.connect(self._refresh_ais_table)
+        self._ais_table_timer.start()
+        self._on_ais_changed()
 
     @property
     def _sim(self):
         return self._config.ship_sim
+
+    def _exec_menu(self, menu: QMenu, pos: QPoint):
+        """Show a context menu and return the chosen action (tests replace this)."""
+        return menu.exec(pos)
 
     # -----------------------------------------------------------------------
     # UI
@@ -111,10 +132,19 @@ class MapTab(QWidget):
 
         # --- Side panel ---
         panel = QWidget()
-        panel.setMinimumWidth(300)
-        panel.setMaximumWidth(420)
-        side = QVBoxLayout(panel)
-        side.setContentsMargins(4, 0, 0, 0)
+        panel.setMinimumWidth(320)
+        panel.setMaximumWidth(460)
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(4, 0, 0, 0)
+        # Start / Pause / Reset run the own ship and AIS contacts together
+        self._sim_row = QHBoxLayout()
+        outer.addLayout(self._sim_row)
+        self._side_tabs = QTabWidget()
+        outer.addWidget(self._side_tabs, 1)
+        ship_page = QWidget()
+        side = QVBoxLayout(ship_page)
+        side.setContentsMargins(4, 4, 4, 4)
+        self._side_tabs.addTab(ship_page, "Ship")
 
         ship_group = QGroupBox("Ship")
         g = QGridLayout(ship_group)
@@ -123,11 +153,12 @@ class MapTab(QWidget):
         self._start_btn.setCheckable(True)
         self._start_btn.clicked.connect(self._on_start_clicked)
         self._reset_btn = QPushButton("⟲ Reset")
-        self._reset_btn.setToolTip("Return the ship to waypoint 1")
+        self._start_btn.setToolTip("Start / pause the own ship and all AIS contacts")
+        self._reset_btn.setToolTip("Own ship back to waypoint 1, AIS contacts back to "
+                                   "their start positions")
         self._reset_btn.clicked.connect(self._on_reset)
-        g.addWidget(self._start_btn, row, 0)
-        g.addWidget(self._reset_btn, row, 1)
-        row += 1
+        self._sim_row.addWidget(self._start_btn)
+        self._sim_row.addWidget(self._reset_btn)
 
         g.addWidget(QLabel("Speed:"), row, 0)
         self._speed = QDoubleSpinBox()
@@ -234,6 +265,8 @@ class MapTab(QWidget):
         preset_btn.clicked.connect(self.ship_preset_requested.emit)
         side.addWidget(preset_btn)
 
+        self._side_tabs.addTab(self._build_ais_page(), "AIS")
+
         splitter.addWidget(panel)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 0)
@@ -317,7 +350,8 @@ class MapTab(QWidget):
                 self._start_btn.setChecked(False)
                 QMessageBox.information(
                     self, "Ship Simulator",
-                    "Click the map to add at least two waypoints first.")
+                    "Click the map to add at least two waypoints, or add an "
+                    "AIS contact on the AIS tab, first.")
         else:
             self._engine.ship_pause()
 
@@ -337,7 +371,7 @@ class MapTab(QWidget):
             target = wps[state.active_index]
         self._view.set_ship(state, target)
         self._start_btn.blockSignals(True)
-        running = bool(state and state.running)
+        running = self._engine.sim_running
         self._start_btn.setChecked(running)
         self._start_btn.setText("⏸ Pause" if running else "▶ Start")
         self._start_btn.blockSignals(False)
@@ -411,7 +445,7 @@ class MapTab(QWidget):
         insert = None
         if index < len(self._sim.waypoints) - 1:
             insert = menu.addAction(f"Insert waypoint after {index + 1}")
-        chosen = menu.exec(pos)
+        chosen = self._exec_menu(menu, pos)
         if chosen is delete:
             del self._sim.waypoints[index]
             self._route_changed()
@@ -474,3 +508,327 @@ class MapTab(QWidget):
 
     def apply_theme(self, theme: str) -> None:
         self._view.apply_theme(theme)
+        self._on_ais_changed()
+
+    # -----------------------------------------------------------------------
+    # AIS page
+    # -----------------------------------------------------------------------
+
+    @property
+    def _ais(self):
+        return self._config.ais
+
+    def _build_ais_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 4, 4, 4)
+
+        tx = QGroupBox("Transmit")
+        tl = QVBoxLayout(tx)
+        self._ais_enable = QCheckBox("Send AIS (!AIVDM) to:")
+        self._ais_enable.setChecked(self._ais.enabled)
+        self._ais_enable.toggled.connect(self._on_ais_enable)
+        tl.addWidget(self._ais_enable)
+        self._ais_outputs = QListWidget()
+        self._ais_outputs.setMaximumHeight(70)
+        self._ais_outputs.itemChanged.connect(self._on_ais_output_changed)
+        tl.addWidget(self._ais_outputs)
+        self._ais_tx_status = QLabel("")
+        self._ais_tx_status.setWordWrap(True)
+        self._ais_tx_status.setStyleSheet("color: gray;")
+        tl.addWidget(self._ais_tx_status)
+        lay.addWidget(tx)
+
+        contacts = QGroupBox("Contacts")
+        cl = QVBoxLayout(contacts)
+        self._ais_table = QTableWidget(0, 5)
+        self._ais_table.setHorizontalHeaderLabels(["Name", "Status", "SOG", "NM", "Brg"])
+        self._ais_table.verticalHeader().setVisible(False)
+        self._ais_table.setWordWrap(False)
+        self._ais_table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._ais_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        hh = self._ais_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in range(1, 5):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self._ais_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._ais_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._ais_table.itemSelectionChanged.connect(self._on_ais_selection)
+        self._ais_table.cellDoubleClicked.connect(lambda r, _c: self._center_on_ais_row(r))
+        self._ais_table.setToolTip("Double-click to center the map on a contact.\n"
+                                   "Range/bearing are from the own ship.")
+        cl.addWidget(self._ais_table)
+        row = QHBoxLayout()
+        add_btn = QPushButton("+ Add…")
+        add_btn.setToolTip("Add a contact at the map center (or right-click the map)")
+        add_btn.clicked.connect(self._ais_add_at_view_center)
+        edit_btn = QPushButton("Edit…")
+        edit_btn.clicked.connect(self._ais_edit_selected)
+        del_btn = QPushButton("Delete")
+        del_btn.clicked.connect(self._ais_delete_selected)
+        clear_btn = QPushButton("Clear all")
+        clear_btn.clicked.connect(self._ais_clear_all)
+        for b in (add_btn, edit_btn, del_btn, clear_btn):
+            row.addWidget(b)
+        cl.addLayout(row)
+        lay.addWidget(contacts, 1)
+
+        rnd = QGroupBox("Random traffic")
+        rl = QHBoxLayout(rnd)
+        rl.addWidget(QLabel("Add"))
+        self._ais_count = QSpinBox()
+        self._ais_count.setRange(1, 200)
+        self._ais_count.setValue(max(1, min(200, int(self._ais.random_count))))
+        rl.addWidget(self._ais_count)
+        rl.addWidget(QLabel(f"within {self._ais.random_range_nm:g} NM"))
+        add_rnd = QPushButton("Add random")
+        add_rnd.setToolTip(
+            "Random contacts on water within range of the own ship (or the map\n"
+            "center if there is no route). A random contact that sails out of\n"
+            "range is replaced by a new one inside it.")
+        add_rnd.clicked.connect(self._ais_add_random)
+        rl.addWidget(add_rnd)
+        rem_rnd = QPushButton("Remove random")
+        rem_rnd.clicked.connect(self._ais_remove_random)
+        rl.addWidget(rem_rnd)
+        lay.addWidget(rnd)
+
+        hint = QLabel("Right-click the map to add a contact there · drag a contact "
+                      "to move its start position · right-click a contact to edit it. "
+                      "Start / Pause / Reset above move contacts with the own ship.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+        lay.addWidget(hint)
+
+        self._view.map_menu.connect(self._on_map_menu)
+        self._view.ais_menu.connect(self._on_ais_menu)
+        self._view.ais_moved.connect(self._on_ais_moved)
+        self._view.ais_activated.connect(self._ais_edit)
+        return page
+
+    # --- outputs ------------------------------------------------------------------
+
+    def refresh_ais_outputs(self) -> None:
+        """Rebuild the output list (call after Connections are applied)."""
+        self._ais_outputs.blockSignals(True)
+        self._ais_outputs.clear()
+        options = [(f"COM: {cp.label or cp.port}", cp.port) for cp in self._config.com_ports]
+        options += [(f"UDP: {u.label or f'{u.host}:{u.port}'}",
+                     UdpManager.make_endpoint_id(u.host, u.port))
+                    for u in self._config.udp_endpoints]
+        for label, oid in options:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, oid)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if oid in self._ais.outputs
+                               else Qt.CheckState.Unchecked)
+            self._ais_outputs.addItem(item)
+        if not options:
+            self._ais_outputs.addItem("(add a COM port or UDP endpoint on the Connections tab)")
+        self._ais_outputs.blockSignals(False)
+        self._update_ais_tx_status()
+
+    def _on_ais_output_changed(self, item: QListWidgetItem) -> None:
+        oid = item.data(Qt.ItemDataRole.UserRole)
+        if not oid:
+            return
+        outs = [o for o in self._ais.outputs if o != oid]
+        if item.checkState() == Qt.CheckState.Checked:
+            outs.append(oid)
+        self._ais.outputs = outs
+        self._update_ais_tx_status()
+
+    def _on_ais_enable(self, checked: bool) -> None:
+        self._ais.enabled = checked
+        self._update_ais_tx_status()
+
+    def _update_ais_tx_status(self) -> None:
+        n = len(self._ais.outputs)
+        if not self._ais.enabled:
+            text = "AIS output is off."
+        elif n == 0:
+            text = "Tick at least one output."
+        else:
+            text = (f"Sending to {n} output{'s' if n != 1 else ''} while the engine "
+                    "runs (realistic ITU-R M.1371 report rates).")
+        self._ais_tx_status.setText(text)
+
+    # --- map updates --------------------------------------------------------------
+
+    def _contact_views(self):
+        return [SimpleNamespace(mmsi=c.mmsi, lat=c.lat, lon=c.lon, cog=c.cfg.cog,
+                                sog=c.cfg.sog, status=c.cfg.status,
+                                ais_class=c.cfg.ais_class, name=c.cfg.name)
+                for c in self._engine.ais.contacts]
+
+    def _on_ais_changed(self) -> None:
+        self._view.set_ais(self._contact_views())
+        mmsis = [t.mmsi for t in self._ais.targets]
+        if mmsis != self._ais_rows:
+            self._ais_table_dirty = True
+            self._refresh_ais_table()
+
+    def _refresh_ais_table(self) -> None:
+        if not self.isVisible() and not self._ais_table_dirty:
+            return
+        contacts = self._engine.ais.contacts
+        own = self._engine.ship_sim.state
+        selected = self._selected_ais_mmsi()
+        self._ais_rows = [c.mmsi for c in contacts]
+        self._ais_table.blockSignals(True)
+        self._ais_table.setRowCount(len(contacts))
+        for r, c in enumerate(contacts):
+            t = c.cfg
+            rng = brg = ""
+            if own is not None:
+                rng = f"{rhumb_distance_nm(own.lat, own.lon, c.lat, c.lon):.1f}"
+                brg = f"{rhumb_bearing(own.lat, own.lon, c.lat, c.lon):03.0f}°"
+            values = [
+                t.name or str(t.mmsi),
+                f"{STATUS_SHORT.get(t.status, t.status)} {t.ais_class}",
+                f"{t.sog:.1f}" if t.status == STATUS_UNDERWAY else "0.0",
+                rng, brg,
+            ]
+            tip = (f"{t.name or '(no name)'}\nMMSI {t.mmsi} · Class {t.ais_class} · "
+                   f"{STATUS_LABELS.get(t.status, t.status)}"
+                   + ("\nRandom contact (replaced if it leaves the area)" if t.random else ""))
+            for col, v in enumerate(values):
+                item = self._ais_table.item(r, col)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self._ais_table.setItem(r, col, item)
+                item.setText(v)
+                item.setToolTip(tip)
+            if c.mmsi == selected:
+                self._ais_table.selectRow(r)
+        self._ais_table.blockSignals(False)
+        self._ais_table_dirty = False
+
+    def _selected_ais_mmsi(self) -> Optional[int]:
+        model = self._ais_table.selectionModel()
+        rows = [i.row() for i in model.selectedRows()] if model else []
+        if rows and rows[0] < len(self._ais_rows):
+            return self._ais_rows[rows[0]]
+        return None
+
+    def _on_ais_selection(self) -> None:
+        self._view.select_ais(self._selected_ais_mmsi())
+        self._view.set_ais(self._contact_views())
+
+    def _center_on_ais_row(self, row: int) -> None:
+        if 0 <= row < len(self._ais_rows):
+            c = self._engine.ais.contact(self._ais_rows[row])
+            if c:
+                self._view.center_on(c.lat, c.lon)
+
+    # --- add / edit / delete ------------------------------------------------------
+
+    def _target(self, mmsi: int):
+        return next((t for t in self._ais.targets if t.mmsi == mmsi), None)
+
+    def _on_map_menu(self, lat: float, lon: float, pos: QPoint) -> None:
+        menu = QMenu(self)
+        add_ais = menu.addAction("Add AIS contact here…")
+        add_wp = menu.addAction("Add waypoint here")
+        chosen = self._exec_menu(menu, pos)
+        if chosen is add_ais:
+            self._ais_add(lat, lon)
+        elif chosen is add_wp:
+            self._on_map_clicked(lat, lon)
+
+    def _ais_add_at_view_center(self) -> None:
+        lat, lon = self._view.view_center() if self._view.has_map() else (
+            self._sim.map_center_lat, self._sim.map_center_lon)
+        self._ais_add(lat, lon)
+
+    def _ais_add(self, lat: float, lon: float) -> None:
+        dlg = AisContactDialog(self, lat=lat, lon=lon, mmsi=self._engine.ais.next_mmsi(),
+                               used_mmsis=[t.mmsi for t in self._ais.targets])
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        t = dlg.result_target()
+        self._ais.targets.append(t)
+        self._engine.ais_contacts_changed(t.mmsi)
+        self._side_tabs.setCurrentIndex(1)
+
+    def _ais_edit(self, mmsi: int) -> None:
+        old = self._target(mmsi)
+        if old is None:
+            return
+        dlg = AisContactDialog(self, target=old,
+                               used_mmsis=[t.mmsi for t in self._ais.targets])
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new = dlg.result_target()
+        self._ais.targets[self._ais.targets.index(old)] = new
+        self._engine.ais_contacts_changed(new.mmsi)
+
+    def _ais_edit_selected(self) -> None:
+        mmsi = self._selected_ais_mmsi()
+        if mmsi is not None:
+            self._ais_edit(mmsi)
+
+    def _ais_delete(self, mmsi: int) -> None:
+        t = self._target(mmsi)
+        if t is not None:
+            self._ais.targets.remove(t)
+            self._engine.ais_contacts_changed()
+
+    def _ais_delete_selected(self) -> None:
+        mmsi = self._selected_ais_mmsi()
+        if mmsi is not None:
+            self._ais_delete(mmsi)
+
+    def _ais_clear_all(self) -> None:
+        if not self._ais.targets:
+            return
+        if QMessageBox.question(self, "Clear AIS Contacts",
+                                f"Delete all {len(self._ais.targets)} AIS contacts?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self._ais.targets.clear()
+        self._engine.ais_contacts_changed()
+
+    def _on_ais_menu(self, mmsi: int, pos: QPoint) -> None:
+        t = self._target(mmsi)
+        if t is None:
+            return
+        menu = QMenu(self)
+        title = menu.addAction(f"{t.name or '(no name)'} — {t.mmsi}")
+        title.setEnabled(False)
+        menu.addSeparator()
+        edit = menu.addAction("Edit…")
+        delete = menu.addAction("Delete")
+        chosen = self._exec_menu(menu, pos)
+        if chosen is edit:
+            self._ais_edit(mmsi)
+        elif chosen is delete:
+            self._ais_delete(mmsi)
+
+    def _on_ais_moved(self, mmsi: int, lat: float, lon: float) -> None:
+        t = self._target(mmsi)
+        if t is None:
+            return
+        t.lat, t.lon = round(lat, 6), round(lon, 6)
+        self._engine.ais_contacts_changed(mmsi, reposition=True)
+
+    def _ais_add_random(self) -> None:
+        n = self._ais_count.value()
+        self._ais.random_count = n
+        fallback = self._view.view_center() if self._view.has_map() else (
+            self._sim.map_center_lat, self._sim.map_center_lon)
+        from PySide6.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            added = self._engine.ais_add_random(n, fallback)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if added < n:
+            QMessageBox.information(
+                self, "Random AIS Traffic",
+                f"Added {added} of {n} contacts: there isn't enough open water "
+                f"within {self._ais.random_range_nm:g} NM to place the rest.")
+        self._side_tabs.setCurrentIndex(1)
+
+    def _ais_remove_random(self) -> None:
+        self._engine.ais_remove_random()

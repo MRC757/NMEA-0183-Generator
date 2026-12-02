@@ -340,6 +340,11 @@ class SentencesTab(QWidget):
             self._output_list.item(i).data(Qt.ItemDataRole.UserRole)
             for i in range(self._output_list.count())
         ]
+        # Don't put navigation sentences on a port reserved for AIS (one that
+        # carries AIS but no existing sentence), unless it's the only output
+        used = {o for c in self._config.sentences for o in c.outputs}
+        ais_only = set(self._config.ais.outputs) - used
+        nmea_outputs = [o for o in all_outputs if o not in ais_only] or all_outputs
         added, updated, touched = [], [], []
         for sid in SHIP_PRESET:
             cfg = next((c for c in self._config.sentences
@@ -349,7 +354,7 @@ class SentencesTab(QWidget):
                 cfg = NmeaSentenceConfig(
                     sentence_id=sid, talker_id="GP", enabled=True, rate_hz=1.0,
                     fields={f.name: f.default for f in s_def.fields},
-                    outputs=list(all_outputs),
+                    outputs=list(nmea_outputs),
                 )
                 self._config.sentences.append(cfg)
                 added.append(sid)

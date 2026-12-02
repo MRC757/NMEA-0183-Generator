@@ -5,11 +5,77 @@ Uses Python's built-in socket module — zero external dependencies.
 Each receive endpoint runs in its own background thread.
 """
 
+import ipaddress
 import socket
+import sys
 import threading
 import time
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Set, Tuple
 from dataclasses import dataclass
+
+
+# ---------------------------------------------------------------------------
+# Same-PC helpers
+# ---------------------------------------------------------------------------
+
+def bind_exclusive(sock: socket.socket) -> None:
+    """
+    Make the next bind() exclusive. On Windows, SO_EXCLUSIVEADDRUSE stops
+    another program (e.g. an ECDIS on the same PC) and this one from sharing
+    a UDP port, which would make Windows deliver each datagram to only one
+    of them. Elsewhere, simply not setting SO_REUSEADDR has the same effect.
+    """
+    if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+
+
+_local_addrs: Optional[Set[str]] = None
+
+
+def local_addresses() -> Set[str]:
+    """IPv4/IPv6 addresses of this computer (cached)."""
+    global _local_addrs
+    if _local_addrs is None:
+        addrs = {"127.0.0.1", "::1", "0.0.0.0"}
+        try:
+            name = socket.gethostname()
+            addrs.update(socket.gethostbyname_ex(name)[2])
+            addrs.update(str(info[4][0]) for info in socket.getaddrinfo(name, None))
+        except OSError:
+            pass
+        _local_addrs = addrs
+    return _local_addrs
+
+
+def is_local_host(host: str) -> bool:
+    """True if `host` is this computer (loopback, localhost, or one of its IPs)."""
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return h == socket.gethostname().lower()
+    return ip.is_loopback or str(ip) in local_addresses()
+
+
+def udp_port_in_use(port: int) -> bool:
+    """
+    True if another program has UDP `port` bound on this computer, i.e. an
+    ECDIS on the same PC is listening on it. An exclusive bind to all
+    addresses fails whenever any socket holds the port, however it was bound.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        bind_exclusive(sock)
+        sock.bind(("0.0.0.0", int(port)))
+        return False
+    except OSError:
+        return True
+    finally:
+        sock.close()
 
 
 @dataclass
@@ -74,8 +140,8 @@ class UdpManager:
 
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if local_port > 0:
+                bind_exclusive(sock)
                 sock.bind(("0.0.0.0", local_port))
             with self._lock:
                 self._send_sockets[endpoint_id] = sock
@@ -89,32 +155,34 @@ class UdpManager:
 
         return endpoint_id
 
-    def open_receive(self, host: str, port: int) -> str:
+    def open_receive(self, host: str, port: int, listen_port: int = 0) -> str:
         """
-        Open a UDP receive socket bound to (host, port).
+        Open a UDP receive socket for the endpoint (host, port), listening on
+        `listen_port` (0 = the remote port, as in earlier versions).
+        Binds to 0.0.0.0 to receive on all interfaces, exclusively.
         Returns the endpoint_id.
-        Binds to 0.0.0.0 to receive on all interfaces.
         """
         endpoint_id = self.make_endpoint_id(host, port)
+        bind_port = int(listen_port) or int(port)
         with self._lock:
             if endpoint_id in self._recv_sockets:
                 return endpoint_id
 
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            bind_exclusive(sock)
             sock.settimeout(1.0)
             # Bind to all interfaces so broadcast/multicast NMEA traffic is
             # received regardless of which network adapter delivers it.
             # The configured host is the send target, not the receive address.
-            sock.bind(("0.0.0.0", port))
+            sock.bind(("0.0.0.0", bind_port))
 
             stop_event = threading.Event()
             thread = threading.Thread(
                 target=self._recv_loop,
                 args=(endpoint_id, sock, stop_event),
                 daemon=True,
-                name=f"UDP-Recv-{port}",
+                name=f"UDP-Recv-{bind_port}",
             )
 
             with self._lock:
@@ -131,7 +199,8 @@ class UdpManager:
 
             thread.start()
         except Exception as e:
-            self._on_error(endpoint_id, f"Failed to bind receive socket on port {port}: {e}")
+            self._on_error(endpoint_id, f"Failed to bind receive socket on port {bind_port} "
+                                        f"(another program may be using it): {e}")
 
         return endpoint_id
 
@@ -188,6 +257,20 @@ class UdpManager:
             eids = list(self._send_sockets)
         for eid in eids:
             self.send(eid, sentence)
+
+    def bound_local_ports(self) -> Set[int]:
+        """Local UDP ports this program currently has bound."""
+        ports: Set[int] = set()
+        with self._lock:
+            socks = list(self._send_sockets.values()) + list(self._recv_sockets.values())
+        for sock in socks:
+            try:
+                port = sock.getsockname()[1]
+                if port:
+                    ports.add(port)
+            except OSError:
+                pass
+        return ports
 
     def get_status(self, endpoint_id: str) -> Optional[UdpStatus]:
         return self._statuses.get(endpoint_id)

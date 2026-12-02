@@ -236,6 +236,8 @@ class MainWindow(QMainWindow):
         self._sentences_tab.sentences_changed.connect(self._fields_tab.refresh)
         self._connections_tab.connections_changed.connect(self._sentences_tab._refresh_output_list)
         self._map_tab.ship_preset_requested.connect(self._apply_ship_preset)
+        self._connections_tab.connections_changed.connect(self._map_tab.refresh_ais_outputs)
+        self._connections_tab.routing_changed.connect(self._sentences_tab._load_config_sentences)
 
     # -----------------------------------------------------------------------
     # Actions

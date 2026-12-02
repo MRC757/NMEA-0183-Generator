@@ -30,6 +30,8 @@ Output follows the **NMEA 0183 version 2.3** sentence layouts (see
 | **System tray** | Optional: the close button can keep the app running in the tray (View → Minimize to Tray on Close). Double-click the tray icon to restore |
 | **Configuration files** | File → Open / Save / Save As / Open Recent; save setups anywhere and switch between them. The last-used file reopens at launch (default: `%USERPROFILE%\.nmea_tool\nmea_tool_config.json`) |
 | **Ship simulator on a map** | Built-in North America map with major rivers (no download). Click to lay waypoints; a simulated ship sails them with realistic turns and drives position, heading, speed and depth sentences |
+| **ECDIS on the same PC** | One-click setup sends NMEA and AIS over the network loopback (127.0.0.1) to an ECDIS running on this computer, and checks that it's listening |
+| **Simulated AIS traffic** | Add moored, anchored and moving AIS contacts on the map, or N random contacts within 20 NM; sends `!AIVDM` messages 1, 5, 18 and 24 at realistic ITU-R M.1371 rates |
 | **Computer clock time** | GGA, RMC, GLL, ZDA and other time-bearing sentences take UTC time/date from the PC clock (per-sentence toggle on the Fields tab) |
 | **Zero end-user install** | Portable folder built with PyInstaller — unzip and run |
 
@@ -60,6 +62,9 @@ nmea_tool/
 │   ├── nmea_sentences.py            Full standard sentence + field definitions
 │   ├── nmea_time.py                 Fills time/date fields from the PC clock
 │   ├── ship_sim.py                  Simulated ship: route following, turns, NMEA fields
+│   ├── ais.py                       AIS message encoding (types 1, 5, 18, 24) to !AIVDM
+│   ├── ais_sim.py                   Simulated AIS contacts, random traffic, report schedule
+│   ├── water_mask.py                Land/water test used to place random contacts
 │   ├── map_data.py                  Bundled map file format, Mercator projection, loader
 │   ├── com_port_manager.py          Multi-port COM I/O (pyserial + threading)
 │   ├── udp_manager.py               Multi-endpoint UDP I/O (socket + threading)
@@ -68,7 +73,9 @@ nmea_tool/
 ├── ui/
 │   ├── main_window.py               Tabbed window, menu, system tray
 │   ├── dialogs/
-│   │   └── custom_sentence_editor.py   Custom / proprietary sentence builder
+│   │   ├── custom_sentence_editor.py   Custom / proprietary sentence builder
+│   │   ├── ais_contact_dialog.py    Add / edit an AIS contact
+│   │   └── ecdis_setup_dialog.py    Same-PC ECDIS (loopback) quick setup
 │   ├── widgets/
 │   │   └── map_view.py              Zoomable map, waypoints, ship symbol
 │   └── tabs/
@@ -95,6 +102,8 @@ nmea_tool/
     ├── test_nmea_parser.py          Unit tests — parser, checksum, build/parse
     ├── test_clock_and_config.py     Unit tests — PC clock fields, config files
     ├── test_ship_sim.py             Unit tests — ship navigation, turns, NMEA fields
+    ├── test_ais.py                  Unit tests — AIS encoding, contacts, random traffic
+    ├── test_loopback.py             Tests — same-PC ECDIS over 127.0.0.1, port safety
     ├── test_connections_tab.py      UI tests — connection table editing
     └── test_custom_sentence_editor.py  Unit tests — editor dialog logic
 ```
@@ -198,6 +207,55 @@ Saving the file also stores what the tables show, even without Apply.
 To remove a row, click its row number or any field in it, then press
 **− Remove Selected**.
 
+UDP endpoints are **send-only by default**. To receive from a device, tick
+**Receive**; it listens on the **Listen Port** (`same` = the Remote Port, as
+in earlier versions). Ports are bound exclusively, so this program never
+shares a port with another program on the PC.
+
+### Running the ECDIS on the same PC
+
+To feed an ECDIS (or any NMEA program) installed on this computer, use the
+network loopback address `127.0.0.1`:
+
+1. In the ECDIS, set an NMEA input to **UDP**, listening on a port (10110 is
+   the usual NMEA port) on `127.0.0.1` or all addresses. If it takes AIS on a
+   separate input, give that its own port, for example 10111. Start the ECDIS.
+2. In NMEA Tool, **Connections → 🖥 Same-PC ECDIS…**: enter the NMEA port,
+   and tick *Send AIS to a separate port* if the ECDIS uses one. Each port
+   shows **✓ ECDIS appears to be listening** once the ECDIS has opened it
+   (the status refreshes every 2 seconds; **Check again** forces it).
+3. Press **Set up**. This creates send-only endpoints to `127.0.0.1`,
+   routes every NMEA sentence to the NMEA port and AIS to the AIS port (or
+   to the NMEA port when shared), and applies the changes.
+4. Turn on data: **Map → 📡 Send ship data…** for position/heading/speed/
+   depth, and tick **Send AIS** on the Map tab's AIS panel for contacts.
+   The **Monitor** tab shows every sentence sent.
+
+You can also set this up by hand: add a UDP endpoint with host `127.0.0.1`,
+the ECDIS's port, **Send** ticked and **Receive** unticked.
+
+Rules that keep the two programs from interfering (enforced automatically
+for any endpoint on this PC: `127.0.0.1`, `localhost` or the PC's own
+address):
+
+- **Receive** is locked off unless you set a **Listen Port** different from
+  the Remote Port. Listening on the ECDIS's own port would let Windows hand
+  each datagram to only one of the two programs, so the ECDIS would randomly
+  miss data.
+- A **Local Port** equal to the ECDIS's port is ignored (with a message in
+  the Monitor) and flagged in red on the Connections tab; leave it on *auto*.
+
+Troubleshooting:
+
+| Symptom | Check |
+|---|---|
+| ⚠ *nothing listening yet* | The ECDIS isn't running, or its UDP input is on a different port or not enabled |
+| ✓ shown but no data in the ECDIS | Its input is bound to the network card's address only; set it to `127.0.0.1` or all addresses. Make sure **Send ship data** / **Send AIS** are on and the Monitor shows TX lines |
+| Data arrives but position is rejected | See the ECDIS's sensor/alarm list (e.g. position source selection, time checks) |
+| Another program shows ✓ | Something else holds that port; use the port the ECDIS is configured for |
+
+Windows Firewall doesn't normally affect traffic to `127.0.0.1`.
+
 ### Computer clock
 
 Every standard sentence with a UTC time field (GGA, RMC, GLL, GNS, ZDA, GBS,
@@ -224,8 +282,10 @@ appear as you zoom in.
 
 Ship controls:
 
-- **▶ Start / ⏸ Pause / ⟲ Reset**: the ship starts on waypoint 1 and sails
-  the route. Reset returns it to waypoint 1.
+- **▶ Start / ⏸ Pause / ⟲ Reset** (above the Ship and AIS tabs): run the
+  own ship and all AIS contacts on one clock. The ship starts on waypoint 1
+  and sails the route; Reset returns it to waypoint 1 and AIS contacts to
+  their start positions. Start also works with AIS contacts but no route.
 - **Speed** (knots): the ship accelerates or slows to it smoothly.
 - **Water depth** (metres, with feet and fathoms shown): one global value,
   changed with the spin box or the **−1 / +1** buttons and applied immediately.
@@ -250,6 +310,48 @@ The route, speed, depth, end-of-route choice, turn rate and map view are
 saved in the configuration file. The map is drawn from Natural Earth data
 (public domain) at continent scale. It is **not for navigation** and is
 not detailed enough for harbours.
+
+### AIS contacts
+
+The **AIS** tab beside **Ship** on the Map tab simulates other vessels'
+AIS transmissions.
+
+| Action | How |
+|---|---|
+| Add a contact | Right-click the map → **Add AIS contact here…**, or **+ Add…** (map center) |
+| Edit / delete | Right-click (or double-click) the contact, or use the buttons under the list |
+| Move | Drag the contact; this sets its start position |
+| Random traffic | Set a number and press **Add random**; **Remove random** deletes them |
+
+- **Contact settings:** name, MMSI, call sign, Class A or B, ship type,
+  length and beam, destination, and a status:
+  - **Under way:** sails from its start position on a constant course and
+    speed (rhumb line), drawn as a triangle with a 6-minute course line.
+  - **At anchor** (circle) or **Moored** (square): stays put, reports
+    0 kn with AIS navigational status 1 or 5.
+- **Random traffic:** contacts are placed on water within 20 NM of the own
+  ship (or of the map center if there is no route), at least 0.5 NM away.
+  About two thirds are under way (Class A 2–22 kn, Class B 2–12 kn), the rest
+  moored or anchored, about three quarters Class A. A random contact that
+  sails beyond 20 NM is replaced by a new one inside the area, so the count
+  stays constant. Contacts you add yourself are never replaced.
+- **MMSI numbers** for new contacts start at `999000001`, a block that real
+  vessels don't use; you can type any 9-digit MMSI, but each must be unique.
+- **Sending:** tick **Send AIS (!AIVDM)** and at least one output (for
+  example the 38400-baud COM port your ECDIS uses for AIS). Messages go out
+  while the engine runs:
+
+  | Contact | Position report | Static data |
+  |---|---|---|
+  | Class A under way | Type 1 every 10 s (0–14 kn), 6 s (14–23 kn), 2 s (>23 kn) | Type 5 every 6 min |
+  | Class A moored / anchored | Type 1 every 3 min | Type 5 every 6 min |
+  | Class B | Type 18 every 30 s (>2 kn) or 3 min | Types 24A + 24B every 6 min |
+
+  A new contact sends its static data and first position within 3 seconds,
+  so the ECDIS shows its name straight away. Messages alternate between AIS
+  channels A and B. While the simulation is paused, contacts hold position
+  and report 0 kn.
+- Contacts and AIS settings are saved in the configuration file.
 
 ### Close button and system tray
 
@@ -356,8 +458,10 @@ Main thread (Qt event loop)
     │       │       └── [thread per UDP endpoint]  recvfrom loop
     │       ├── Scheduler
     │       │       └── [one background thread]  5ms tick, fires sentences
-    │       └── ShipSimulator
-    │               └── stepped by a 10 Hz QTimer on the main thread
+    │       ├── ShipSimulator + AisTraffic
+    │       │       └── stepped by a 10 Hz QTimer on the main thread (one clock)
+    │       └── AIS transmit QTimer (5 Hz, main thread)
+    │               └── sends due !AIVDM messages to the selected outputs
     │
     └── UI (MainWindow, tabs, dialogs)
             Receives data via Qt signals — always on the main thread
@@ -423,7 +527,9 @@ JSON, and settings a file doesn't contain fall back to defaults, so older
 files still open.
 
 The `ship_sim` section holds the Map tab route (waypoints), speed, depth,
-end-of-route action, turn rate and map view.
+end-of-route action, turn rate and map view. The `ais` section holds the AIS
+contacts (start position, course, speed, status, identity), the output
+selection and the random-traffic settings.
 
 `%USERPROFILE%\.nmea_tool\app_state.json` remembers the last-used file, the
 recent-files list and the close-to-tray preference.

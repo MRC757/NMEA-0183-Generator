@@ -6,20 +6,29 @@ Bridges background threads to the Qt UI via signals.
 """
 
 import time
+from datetime import datetime, timezone
 
 from PySide6.QtCore import QObject, Signal, QTimer
 from typing import List
 
 from config.app_config import AppConfig, NmeaSentenceConfig
 from core.com_port_manager import ComPortManager, PortStatus
-from core.udp_manager import UdpManager, UdpStatus
+from core.udp_manager import UdpManager, UdpStatus, is_local_host
 from core.scheduler import Scheduler, ScheduledSentence
 from core.nmea_parser import build_sentence, build_custom_sentence, parse_sentence, parse_fields
 from core.nmea_sentences import SENTENCE_LOOKUP
 from core.nmea_time import apply_system_time
 from core.ship_sim import ShipSimulator, apply_ship_state
+from core.ais_sim import AisTraffic
+from core.water_mask import default_water_mask
 
-SHIP_TICK_MS = 100   # simulated ship update interval (10 Hz)
+SHIP_TICK_MS = 100   # simulation clock: own ship + AIS motion (10 Hz)
+AIS_TICK_MS = 200    # how often due AIS messages are checked/sent
+
+
+def _water_function():
+    mask = default_water_mask()
+    return mask.is_water if mask else None
 
 
 class NmeaEngine(QObject):
@@ -49,6 +58,9 @@ class NmeaEngine(QObject):
     # Emitted when the simulated ship moves or changes (ShipState or None)
     ship_state_changed = Signal(object)
 
+    # Emitted when AIS contacts move, or are added / edited / removed
+    ais_changed = Signal()
+
     def __init__(self, config: AppConfig, parent=None):
         super().__init__(parent)
         self._config = config
@@ -75,6 +87,15 @@ class NmeaEngine(QObject):
         self._ship_timer.setInterval(SHIP_TICK_MS)
         self._ship_timer.timeout.connect(self._on_ship_tick)
         self._ship_last_tick = 0.0
+        self._sim_running = False   # one clock for own ship and AIS contacts
+
+        # Simulated AIS traffic (Map tab, AIS panel)
+        self.ais = AisTraffic(config.ais, water_factory=_water_function)
+        self._ais_center = None     # where random traffic was last generated
+        self._ais_timer = QTimer(self)
+        self._ais_timer.setInterval(AIS_TICK_MS)
+        self._ais_timer.timeout.connect(self._on_ais_tick)
+        self._ais_timer.start()
 
     # -----------------------------------------------------------------------
     # Lifecycle
@@ -100,6 +121,8 @@ class NmeaEngine(QObject):
         """Apply updated config without full restart."""
         self._config = config
         self.ship_sim.settings = config.ship_sim
+        self.ais.settings = config.ais
+        self.ais.sync()
         self._scheduler.clear()
         self._load_sentences()
 
@@ -107,30 +130,45 @@ class NmeaEngine(QObject):
     # Simulated ship
     # -----------------------------------------------------------------------
 
+    @property
+    def sim_running(self) -> bool:
+        """True while the simulation clock runs (own ship and/or AIS contacts)."""
+        return self._sim_running
+
     def ship_start(self) -> bool:
-        """Start/resume the simulated ship. False if the route is too short."""
-        if not self.ship_sim.start():
+        """
+        Start/resume the simulation: the own ship (if it has a route) and all
+        AIS contacts. False if there is neither a route nor any AIS contact.
+        """
+        ship_ok = self.ship_sim.start()
+        if not ship_ok and not self.ais.contacts:
             return False
+        self._sim_running = True
         self._ship_last_tick = time.monotonic()
         self._ship_timer.start()
         self.ship_state_changed.emit(self.ship_sim.state)
+        self.ais_changed.emit()
         return True
 
     def ship_pause(self) -> None:
+        self._sim_running = False
         self._ship_timer.stop()
         self.ship_sim.pause()
         self.ship_state_changed.emit(self.ship_sim.state)
+        self.ais_changed.emit()
 
     def ship_reset(self) -> None:
+        """Own ship back to waypoint 1, AIS contacts back to their start positions."""
+        self._sim_running = False
         self._ship_timer.stop()
         self.ship_sim.reset()
+        self.ais.reset()
         self.ship_state_changed.emit(self.ship_sim.state)
+        self.ais_changed.emit()
 
     def ship_route_changed(self) -> None:
         """Call after waypoints are added, moved or removed."""
         self.ship_sim.waypoints_changed()
-        if not self.ship_sim.running:
-            self._ship_timer.stop()
         self.ship_state_changed.emit(self.ship_sim.state)
 
     def ship_settings_changed(self) -> None:
@@ -140,14 +178,60 @@ class NmeaEngine(QObject):
 
     def _on_ship_tick(self) -> None:
         now = time.monotonic()
-        dt = now - self._ship_last_tick
+        dt = min(now - self._ship_last_tick, 5.0)
         self._ship_last_tick = now
         state = self.ship_sim.step(dt)
+        self.ais.step(dt, self.ais_reference_position())
         self.ship_state_changed.emit(state)
+        self.ais_changed.emit()
+
+    # -----------------------------------------------------------------------
+    # Simulated AIS traffic
+    # -----------------------------------------------------------------------
+
+    def ais_reference_position(self):
+        """Centre of the random-traffic area: own ship, else where it was generated."""
+        st = self.ship_sim.state
+        if st is not None:
+            return st.lat, st.lon
+        return self._ais_center
+
+    def ais_add_random(self, count: int, fallback_center) -> int:
+        center = self.ais_reference_position() or fallback_center
+        self._ais_center = center
+        added = self.ais.add_random(count, center)
+        self.ais_changed.emit()
+        return added
+
+    def ais_remove_random(self) -> int:
+        removed = self.ais.remove_random()
+        self.ais_changed.emit()
+        return removed
+
+    def ais_contacts_changed(self, mmsi: int | None = None, reposition: bool = True) -> None:
+        """Call after adding, editing or deleting contacts in the config."""
+        self.ais.sync()
+        if mmsi is not None:
+            self.ais.contact_changed(mmsi, reposition)
+        self.ais_changed.emit()
+
+    def _on_ais_tick(self) -> None:
+        settings = self._config.ais
+        if not (self._running and settings.enabled and settings.outputs):
+            return
+        lines = self.ais.due_sentences(time.monotonic(), datetime.now(timezone.utc).second,
+                                       running=self._sim_running)
+        outputs = list(settings.outputs)
+        for line in lines:
+            self._dispatch(outputs, line)
 
     # -----------------------------------------------------------------------
     # Public helpers
     # -----------------------------------------------------------------------
+
+    def bound_udp_ports(self):
+        """Local UDP ports this program has bound (for the same-PC port check)."""
+        return self._udp.bound_local_ports()
 
     def available_com_ports(self) -> List[str]:
         return self._com.available_ports()
@@ -206,11 +290,29 @@ class NmeaEngine(QObject):
                 )
 
         for udp in self._config.udp_endpoints:
-            if udp.enabled:
-                if udp.send:
-                    self._udp.open_send(udp.host, udp.port, udp.local_port)
-                if udp.receive:
-                    self._udp.open_receive(udp.host, udp.port)
+            if not udp.enabled:
+                continue
+            eid = UdpManager.make_endpoint_id(udp.host, udp.port)
+            local = is_local_host(udp.host)
+            if udp.send:
+                local_port = udp.local_port
+                if local and local_port == udp.port:
+                    # Binding the target's own port would steal it from the
+                    # program (ECDIS) listening there on this PC
+                    self.error_occurred.emit(
+                        eid, f"Local port {local_port} ignored: it is the port the "
+                             f"program on this PC listens on.")
+                    local_port = 0
+                self._udp.open_send(udp.host, udp.port, local_port)
+            if udp.receive:
+                listen = udp.listen_port or udp.port
+                if local and listen == udp.port:
+                    self.error_occurred.emit(
+                        eid, f"Receive skipped: listening on port {listen} would "
+                             f"share it with the program on this PC. Set a different "
+                             f"Listen Port to receive.")
+                else:
+                    self._udp.open_receive(udp.host, udp.port, udp.listen_port)
 
     def _load_sentences(self) -> None:
         """Register all sentences with the scheduler (it skips disabled ones),
