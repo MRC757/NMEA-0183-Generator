@@ -63,7 +63,7 @@ STANDARD_SENTENCES: List[NmeaSentenceDef] = [
         NmeaFieldDef("track_angle", "Track Angle True", units="deg", default="0.0"),
         NmeaFieldDef("date", "Date (ddmmyy)", default="010124"),
         NmeaFieldDef("mag_var", "Magnetic Variation", units="deg", default=""),
-        NmeaFieldDef("mag_var_dir", "Magnetic Variation Direction", choices=["E","W"], default=""),
+        NmeaFieldDef("mag_var_dir", "Magnetic Variation Direction", choices=["", "E","W"], default=""),
         NmeaFieldDef("mode", "Mode Indicator", choices=["A","D","E","M","S","N"], default="A"),
     ]),
 
@@ -198,9 +198,9 @@ STANDARD_SENTENCES: List[NmeaSentenceDef] = [
     NmeaSentenceDef("HDG", "Heading - Deviation & Variation", category="Heading", fields=[
         NmeaFieldDef("heading", "Magnetic Sensor Heading", units="deg", default="0.0"),
         NmeaFieldDef("deviation", "Magnetic Deviation", units="deg", default=""),
-        NmeaFieldDef("dev_dir", "Deviation Direction", choices=["E","W"], default=""),
+        NmeaFieldDef("dev_dir", "Deviation Direction", choices=["", "E","W"], default=""),
         NmeaFieldDef("variation", "Magnetic Variation", units="deg", default=""),
-        NmeaFieldDef("var_dir", "Variation Direction", choices=["E","W"], default=""),
+        NmeaFieldDef("var_dir", "Variation Direction", choices=["", "E","W"], default=""),
     ]),
 
     NmeaSentenceDef("HDM", "Heading - Magnetic", category="Heading", fields=[
@@ -417,9 +417,9 @@ STANDARD_SENTENCES: List[NmeaSentenceDef] = [
         NmeaFieldDef("heading", "Heading", units="deg", default="0.0"),
         NmeaFieldDef("status", "Status", choices=["A","V"], default="A"),
         NmeaFieldDef("vessel_course", "Vessel Course", units="deg", default="0.0"),
-        NmeaFieldDef("course_ref", "Course Reference", choices=["B","M","W","R","P"], default="T"),
+        NmeaFieldDef("course_ref", "Course Reference (B=bottom, M=manual, W=water, R=radar, P=positioning)", choices=["B","M","W","R","P"], default="P"),
         NmeaFieldDef("vessel_speed", "Vessel Speed", units="knots", default="0.0"),
-        NmeaFieldDef("speed_ref", "Speed Reference", choices=["B","M","W","R","P"], default="N"),
+        NmeaFieldDef("speed_ref", "Speed Reference (B=bottom, M=manual, W=water, R=radar, P=positioning)", choices=["B","M","W","R","P"], default="P"),
         NmeaFieldDef("vessel_set", "Vessel Set", units="deg", default=""),
         NmeaFieldDef("vessel_drift", "Vessel Drift", units="knots", default=""),
         NmeaFieldDef("speed_unit", "Speed Unit", choices=["K","N","S"], default="N"),

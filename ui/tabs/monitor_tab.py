@@ -9,11 +9,15 @@ from PySide6.QtWidgets import (
     QLineEdit
 )
 from PySide6.QtGui import QTextCharFormat, QColor, QFont, QTextCursor
-from PySide6.QtCore import Qt, QDateTime
+from PySide6.QtCore import Qt, QDateTime, QTimer
 from collections import deque
 
 from config.app_config import AppConfig
 
+
+# Lines are collected and written to the log in batches, so heavy traffic
+# (many AIS contacts plus navigation sentences) doesn't repaint per line.
+FLUSH_INTERVAL_MS = 150
 
 # Colour scheme for each message type
 COLOURS = {
@@ -31,8 +35,14 @@ class MonitorTab(QWidget):
         self._config = config
         self._engine = engine
         self._paused = False
-        self._pending: deque = deque(maxlen=2000)
+        self._pending: deque = deque(maxlen=2000)     # held while paused
+        self._batch: deque = deque(maxlen=self._config.monitor.max_lines)
+        self._stats_dirty = False
         self._setup_ui()
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setInterval(FLUSH_INTERVAL_MS)
+        self._flush_timer.timeout.connect(self._flush)
+        self._flush_timer.start()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -119,6 +129,7 @@ class MonitorTab(QWidget):
         self._log.setFont(font)
         self._log.setMaximumBlockCount(self._max_lines_spin.value())
         self._max_lines_spin.valueChanged.connect(self._log.setMaximumBlockCount)
+        self._max_lines_spin.valueChanged.connect(self._resize_batch)
         layout.addWidget(self._log)
 
         # ---- Stats bar ----
@@ -146,14 +157,14 @@ class MonitorTab(QWidget):
         if not self._cb_sent.isChecked():
             return
         self._count_sent += 1
-        self._stats_sent.setText(f"Sent: {self._count_sent}")
+        self._stats_dirty = True
         self._append(f"[TX] [{output_id}]  {raw}", "sent")
 
     def on_sentence_received(self, source_id: str, raw: str) -> None:
         if not self._cb_received.isChecked():
             return
         self._count_recv += 1
-        self._stats_recv.setText(f"Received: {self._count_recv}")
+        self._stats_dirty = True
         self._append(f"[RX] [{source_id}]  {raw}", "received")
 
     def on_sentence_parsed(self, source_id: str, sentence_id: str, parsed: dict) -> None:
@@ -168,7 +179,7 @@ class MonitorTab(QWidget):
         if not self._cb_errors.isChecked():
             return
         self._count_err += 1
-        self._stats_err.setText(f"Errors: {self._count_err}")
+        self._stats_dirty = True
         self._append(f"[ERROR] [{source_id}]  {msg}", "error")
 
     # -----------------------------------------------------------------------
@@ -188,16 +199,37 @@ class MonitorTab(QWidget):
             self._pending.append((line, msg_type))
             return
 
-        self._write_line(line, msg_type)
+        self._batch.append((line, msg_type))
 
-    def _write_line(self, line: str, msg_type: str) -> None:
-        colour = COLOURS.get(msg_type, "#ffffff")
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor(colour))
+    def _resize_batch(self, max_lines: int) -> None:
+        self._batch = deque(self._batch, maxlen=max_lines)
 
+    def _flush(self) -> None:
+        """Write queued lines in one edit, scroll once, update the counters."""
+        if self._stats_dirty:
+            self._stats_dirty = False
+            self._stats_sent.setText(f"Sent: {self._count_sent}")
+            self._stats_recv.setText(f"Received: {self._count_recv}")
+            self._stats_err.setText(f"Errors: {self._count_err}")
+        if not self._batch:
+            return
+        lines = list(self._batch)
+        self._batch.clear()
+        self._write_lines(lines)
+
+    def _write_lines(self, lines) -> None:
+        formats = {}
         cursor = self._log.textCursor()
+        cursor.beginEditBlock()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(line + "\n", fmt)
+        for line, msg_type in lines:
+            fmt = formats.get(msg_type)
+            if fmt is None:
+                fmt = QTextCharFormat()
+                fmt.setForeground(QColor(COLOURS.get(msg_type, "#ffffff")))
+                formats[msg_type] = fmt
+            cursor.insertText(line + "\n", fmt)
+        cursor.endEditBlock()
 
         # Auto-scroll to bottom
         scrollbar = self._log.verticalScrollBar()
@@ -208,14 +240,15 @@ class MonitorTab(QWidget):
         self._pause_btn.setText("▶ Resume" if checked else "⏸ Pause")
 
         if not checked:
-            # Flush pending lines
-            while self._pending:
-                line, msg_type = self._pending.popleft()
-                self._write_line(line, msg_type)
+            # Release the lines held while paused, in order
+            self._batch.extend(self._pending)
+            self._pending.clear()
+            self._flush()
 
     def _clear(self) -> None:
         self._log.clear()
         self._pending.clear()
+        self._batch.clear()
         self._count_sent = 0
         self._count_recv = 0
         self._count_err = 0

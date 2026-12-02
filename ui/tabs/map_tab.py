@@ -33,6 +33,8 @@ from core.ship_sim import (
 from ui.widgets.map_view import MapView
 from ui.dialogs.ais_contact_dialog import AisContactDialog
 
+AIS_REDRAW_MS = 250    # map redraw interval for moving AIS contacts
+
 STATUS_LABELS = {"underway": "Under way", "anchored": "At anchor", "moored": "Moored"}
 STATUS_SHORT = {"underway": "Way", "anchored": "Anch", "moored": "Moor"}
 
@@ -79,6 +81,12 @@ class MapTab(QWidget):
         self._ais_table_timer.setInterval(1000)
         self._ais_table_timer.timeout.connect(self._refresh_ais_table)
         self._ais_table_timer.start()
+        # AIS symbols move at 10 Hz but are redrawn at most ~4 times a second
+        self._ais_redraw_pending = False
+        self._ais_redraw_timer = QTimer(self)
+        self._ais_redraw_timer.setInterval(AIS_REDRAW_MS)
+        self._ais_redraw_timer.timeout.connect(self._redraw_ais_if_pending)
+        self._ais_redraw_timer.start()
         self._on_ais_changed()
 
     @property
@@ -662,11 +670,20 @@ class MapTab(QWidget):
                 for c in self._engine.ais.contacts]
 
     def _on_ais_changed(self) -> None:
-        self._view.set_ais(self._contact_views())
         mmsis = [t.mmsi for t in self._ais.targets]
         if mmsis != self._ais_rows:
+            # Contacts added / removed / replaced: show it immediately
+            self._ais_redraw_pending = False
+            self._view.set_ais(self._contact_views())
             self._ais_table_dirty = True
             self._refresh_ais_table()
+        else:
+            self._ais_redraw_pending = True     # just moved: next redraw tick
+
+    def _redraw_ais_if_pending(self) -> None:
+        if self._ais_redraw_pending:
+            self._ais_redraw_pending = False
+            self._view.set_ais(self._contact_views())
 
     def _refresh_ais_table(self) -> None:
         if not self.isVisible() and not self._ais_table_dirty:

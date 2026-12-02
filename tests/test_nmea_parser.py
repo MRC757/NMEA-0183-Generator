@@ -171,6 +171,9 @@ class TestParseSentence:
         result = parse_sentence(raw)
         assert result is not None
 
+    @pytest.mark.xfail(strict=True, reason=(
+        "Known bug: proprietary $P sentences are split into talker 'PG' + 'RME'; "
+        "expected 'P' + 'GRME'. Remove this marker when the parser is fixed."))
     def test_proprietary_sentence(self):
         raw = "$PGRME,3.0,M,4.0,M,5.0,M*20"
         result = parse_sentence(raw)

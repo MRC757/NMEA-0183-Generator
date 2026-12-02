@@ -242,9 +242,12 @@ class FieldsTab(QWidget):
                 self._fields_table.setItem(row, 3, value_item)
             elif field_def.choices:
                 combo = QComboBox()
-                combo.addItems(field_def.choices)
-                if current_value in field_def.choices:
-                    combo.setCurrentText(current_value)
+                choices = list(field_def.choices)
+                if current_value not in choices:
+                    # Show what is actually sent (e.g. a value from an older file)
+                    choices.insert(0, current_value)
+                combo.addItems(choices)
+                combo.setCurrentText(current_value)
                 combo.currentTextChanged.connect(
                     lambda text, fn=field_def.name: self._on_combo_changed(fn, text)
                 )

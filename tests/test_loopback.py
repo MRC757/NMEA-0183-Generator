@@ -253,3 +253,35 @@ def test_dialog_port_status(app):
     finally:
         dlg.close()
         ecdis.close()
+
+
+def test_quick_start_loopback_test_works(app):
+    """The Quick Start guide's two-endpoint loopback test: A sends, B receives
+    on A's port through its Listen Port (allowed: B's Listen != Remote Port)."""
+    from PySide6.QtWidgets import QApplication
+    from core.engine import NmeaEngine
+    a_port, b_port = _free_port(), _free_port()
+    cfg = AppConfig()
+    cfg.udp_endpoints = [
+        UdpEndpointConfig(host="127.0.0.1", port=a_port, enabled=True, send=True, receive=False),
+        UdpEndpointConfig(host="127.0.0.1", port=b_port, enabled=True, send=False,
+                          receive=True, listen_port=a_port),
+    ]
+    engine = NmeaEngine(cfg)
+    received, errors = [], []
+    engine.sentence_received.connect(lambda src, raw: received.append((src, raw)))
+    engine.error_occurred.connect(lambda src, msg: errors.append(msg))
+    engine.start()
+    try:
+        gga = NmeaSentenceConfig(sentence_id="GGA", use_system_time=False,
+                                 outputs=[f"UDP:127.0.0.1:{a_port}"])
+        engine.send_now(gga)
+        end = time.time() + 2
+        while not received and time.time() < end:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert not errors, errors
+        assert received and received[0][0] == f"UDP:127.0.0.1:{b_port}"
+        assert received[0][1].startswith("$GPGGA,")
+    finally:
+        engine.stop()
