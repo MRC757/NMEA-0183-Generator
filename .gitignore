@@ -44,3 +44,6 @@ desktop.ini
 .pytest_cache/
 .coverage
 htmlcov/
+
+# USCG EAIS IDD page images (reference only; README links the published copies)
+USCG EAIS/
