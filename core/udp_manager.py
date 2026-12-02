@@ -6,6 +6,7 @@ Each receive endpoint runs in its own background thread.
 """
 
 import ipaddress
+import re
 import socket
 import sys
 import threading
@@ -59,6 +60,46 @@ def is_local_host(host: str) -> bool:
     except ValueError:
         return h == socket.gethostname().lower()
     return ip.is_loopback or str(ip) in local_addresses()
+
+
+_HOST_LABEL = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
+
+
+def host_error(host: str) -> str:
+    """
+    '' if `host` is a usable IPv4 address or host name, else why not.
+    Syntax only (no DNS lookup), so it's cheap enough to run while typing.
+    """
+    h = (host or "").strip()
+    if not h:
+        return "Host is empty."
+    if re.fullmatch(r"[0-9.]+", h):
+        try:
+            ipaddress.IPv4Address(h)
+        except ValueError:
+            return f"'{h}' is not a valid IPv4 address (e.g. 192.168.0.61)."
+        return ""
+    try:
+        if ipaddress.ip_address(h).version == 6:
+            return "IPv6 addresses aren't supported; use an IPv4 address."
+    except ValueError:
+        pass
+    if len(h) > 253 or not all(_HOST_LABEL.match(label) for label in h.rstrip(".").split(".")):
+        return f"'{h}' is not a valid IP address or host name."
+    return ""
+
+
+def resolve_host(host: str) -> Tuple[Optional[str], str]:
+    """(IPv4 address, '') or (None, error message)."""
+    err = host_error(host)
+    if err:
+        return None, err
+    h = host.strip()
+    try:
+        infos = socket.getaddrinfo(h, None, socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return None, f"Host '{h}' could not be found (check the name or DNS)."
+    return str(infos[0][4][0]), ""
 
 
 def udp_port_in_use(port: int) -> bool:
@@ -138,6 +179,16 @@ class UdpManager:
             if endpoint_id in self._send_sockets:
                 return endpoint_id
 
+        # Resolve once: an invalid host shows as an error (red), not "active"
+        address, err = resolve_host(host)
+        if address is None:
+            status = UdpStatus(endpoint_id=endpoint_id, host=host, port=port,
+                               active=False, error=err)
+            self._statuses[endpoint_id] = status
+            self._on_status_change(endpoint_id, status)
+            self._on_error(endpoint_id, f"Not sending to {host}:{port}: {err}")
+            return endpoint_id
+
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             if local_port > 0:
@@ -145,7 +196,7 @@ class UdpManager:
                 sock.bind(("0.0.0.0", local_port))
             with self._lock:
                 self._send_sockets[endpoint_id] = sock
-                self._send_targets[endpoint_id] = (host, port)
+                self._send_targets[endpoint_id] = (address, port)
 
             status = UdpStatus(endpoint_id=endpoint_id, host=host, port=port, active=True)
             self._statuses[endpoint_id] = status

@@ -20,6 +20,7 @@ from core.nmea_sentences import SENTENCE_LOOKUP
 from core.nmea_time import apply_system_time
 from core.ship_sim import ShipSimulator, apply_ship_state
 from core.ais_sim import AisTraffic
+from core import gnss_sim
 from core.water_mask import default_water_mask
 
 SHIP_TICK_MS = 100   # simulation clock: own ship + AIS motion (10 Hz)
@@ -219,8 +220,9 @@ class NmeaEngine(QObject):
         settings = self._config.ais
         if not (self._running and settings.enabled and settings.outputs):
             return
-        lines = self.ais.due_sentences(time.monotonic(), datetime.now(timezone.utc).second,
-                                       running=self._sim_running)
+        utc = datetime.now(timezone.utc)
+        lines = self.ais.due_sentences(time.monotonic(), utc.second,
+                                       running=self._sim_running, minute=utc.minute)
         outputs = list(settings.outputs)
         for line in lines:
             self._dispatch(outputs, line)
@@ -325,14 +327,28 @@ class NmeaEngine(QObject):
     # -----------------------------------------------------------------------
 
     def _dispatch(self, output_ids: List[str], raw: str) -> None:
-        """Send a raw sentence to all specified outputs."""
+        """Send raw sentence(s) to all specified outputs, one sentence at a time
+        (e.g. a multi-sentence GSV group goes out as separate datagrams)."""
+        lines = [l + "\r\n" for l in raw.split("\r\n") if l]
         for oid in output_ids:
-            if oid.startswith("UDP:"):
-                self._udp.send(oid, raw)
-            else:
-                self._com.send(oid, raw)
-            # Signal to UI (thread-safe via Qt)
-            self.sentence_sent.emit(oid, raw)
+            for line in lines:
+                if oid.startswith("UDP:"):
+                    self._udp.send(oid, line)
+                else:
+                    self._com.send(oid, line)
+                # Signal to UI (thread-safe via Qt)
+                self.sentence_sent.emit(oid, line)
+
+    def gnss_params(self):
+        """(satellites used, HDOP) for simulated satellites: from the first GGA
+        (enabled first), else GNS, else defaults (8, 1.0)."""
+        sentences = list(self._config.sentences)
+        for sid in ("GGA", "GNS"):
+            candidates = [c for c in sentences if c.sentence_id == sid and not c.is_custom]
+            candidates.sort(key=lambda c: not c.enabled)
+            if candidates:
+                return gnss_sim.parse_gga_params(candidates[0].fields)
+        return 8, 1.0
 
     def build_raw(self, cfg: NmeaSentenceConfig) -> str:
         """
@@ -352,10 +368,21 @@ class NmeaEngine(QObject):
             fields = apply_ship_state(sentence_id, fields, self.ship_sim.state)
         if cfg.use_system_time:
             fields = apply_system_time(sentence_id, fields)
+        if cfg.use_sat_sim and sentence_id in gnss_sim.SAT_FIELDS:
+            used, hdop = self.gnss_params()
+            sats = gnss_sim.constellation(used)
+            if sentence_id == "GSV":
+                return "".join(build_sentence(talker_id, "GSV", f)
+                               for f in gnss_sim.gsv_messages(sats))
+            fields = {**fields, **gnss_sim.gsa_fields(sats, hdop, fields.get("mode1", "A"))}
         s_def = SENTENCE_LOOKUP.get(sentence_id)
         if s_def:
             # Emit fields in the order the sentence definition specifies
             field_values = [fields.get(f.name, f.default) for f in s_def.fields]
+            if sentence_id == "GSV":
+                # Omit empty trailing satellite blocks (standard GSV form)
+                while len(field_values) > 3 and not any(field_values[-4:]):
+                    del field_values[-4:]
         else:
             field_values = list(fields.values())
         return build_sentence(talker_id, sentence_id, field_values)

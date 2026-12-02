@@ -58,8 +58,13 @@ class MainWindow(QMainWindow):
 
     def _setup_window(self) -> None:
         self._update_title()
-        self.resize(self._config.window_width, self._config.window_height)
-        self.move(self._config.window_x, self._config.window_y)
+        st = self._state
+        if st.window_width > 0 and st.window_height > 0:
+            self.resize(st.window_width, st.window_height)
+            self.move(st.window_x, st.window_y)
+        else:
+            self.resize(self._config.window_width, self._config.window_height)
+            self.move(self._config.window_x, self._config.window_y)
 
     def _setup_menu(self) -> None:
         menu_bar = self.menuBar()
@@ -316,7 +321,7 @@ class MainWindow(QMainWindow):
 
         self._status_bar.showMessage(f"Opened {path}", 4000)
 
-    def _confirm_discard_changes(self) -> bool:
+    def _confirm_discard_changes(self, action: str = "opening another configuration") -> bool:
         """If there are unsaved changes, offer to save. False = cancel."""
         self._connections_tab.sync_to_config()
         if not self._is_modified():
@@ -324,7 +329,7 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self, "Unsaved Changes",
             f"Save changes to {os.path.basename(self._config_path)} "
-            "before opening another configuration?",
+            f"before {action}?",
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,
@@ -435,12 +440,24 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def _quit_app(self) -> None:
+    def _quit_app(self) -> bool:
+        """Quit, asking first if there are unsaved changes. False = cancelled."""
+        if self.isHidden() and self._is_modified():
+            self._show_from_tray()          # so the question has its window
+        if not self._confirm_discard_changes("quitting"):
+            return False
+        self._remember_geometry()
         self._engine.stop()
-        self._save_config()   # auto-save to the current configuration file
         if self._tray_icon:
             self._tray_icon.hide()
         QApplication.quit()
+        return True
+
+    def _remember_geometry(self) -> None:
+        st = self._state
+        st.window_x, st.window_y = self.x(), self.y()
+        st.window_width, st.window_height = self.width(), self.height()
+        st.save()
 
     # -----------------------------------------------------------------------
     # Window events
@@ -460,5 +477,7 @@ class MainWindow(QMainWindow):
                 3000,
             )
             return
-        event.accept()
-        self._quit_app()
+        if self._quit_app():
+            event.accept()
+        else:
+            event.ignore()

@@ -64,7 +64,9 @@ simulate AIS traffic, and receive and monitor incoming NMEA.
 
 <p>To remove a row, click its row number or any field in it, then <b>− Remove
 Selected</b>. Changes are shown as <i>not applied</i> until you click <b>Apply
-Changes</b>, which restarts the engine and opens the connections.</p>
+Changes</b>, which restarts the engine and opens the connections. An invalid
+<b>Host / IP</b> (e.g. <tt>192.168..61</tt>) turns red, and Apply Changes won't
+apply until it's fixed.</p>
 
 <h3><a name="ecdis"></a>Sending to an ECDIS on this PC</h3>
 <ol>
@@ -119,6 +121,9 @@ preview updates at the bottom of the panel.
       come from this PC's clock. Untick to send the typed values.</li>
   <li><b>Driven by ship simulator</b> — position, heading, speed and depth come from
       the ship on the Map tab.</li>
+  <li><b>Simulated satellites</b> (GSA, GSV) — satellites consistent with GGA's
+      <i>Number of Satellites</i> and <i>HDOP</i>; GSV is sent as several sentences
+      when more than 4 satellites are in view.</li>
 </ul>
 <p>Fields set by the clock or the simulator are shown greyed out.</p>
 
@@ -150,6 +155,16 @@ preview updates at the bottom of the panel.
       the ship; one that leaves the area is replaced by a new one inside it.</li>
   <li>Tick <b>Send AIS (!AIVDM)</b> and the output(s) to transmit. Contacts report at
       realistic ITU-R M.1371 rates and move with Start / Pause / Reset.</li>
+  <li><b>Encrypted contacts (USCG EAIS):</b> tick <b>Encrypted</b> in the contact
+      dialog (or set <b>Encrypted %</b> for random traffic) and pick its asset type and
+      operational status. The contact is then sent <i>only</i> as USCG Encrypted AIS
+      (DAC 366, AES-128-ECB, CRC-16): a situation report every 15 s (30 s when slower
+      than 3 kn for 3 minutes) and static data every 6 minutes. <b>EAIS format</b> on
+      the AIS tab picks <i>v5.4 (2017)</i>, message 26 with FID 38/39, or
+      <i>v5 (2016)</i>, message 25 with FID 11/12; use the one your ECDIS
+      implements. Encrypted contacts are shown in blue with <b>[E]</b>. Manage keys with
+      <b>🔑 Keys…</b> (32 hex characters); enter the same key on the ECDIS. Use test
+      or training keys only, never operational keys.</li>
 </ul>
 
 <hr/>
@@ -189,7 +204,8 @@ Click <b>💾 Save Log</b> to write the current log to a text file.
   <li><b>Save Configuration As…</b> (<b>Ctrl+Shift+S</b>) keeps different setups
       anywhere; <b>Open Configuration…</b> (<b>Ctrl+O</b>) and <b>Open Recent</b> switch
       between them. The last-used file opens at startup.</li>
-  <li>Quitting (File → Exit or the tray's Quit) also saves the current file.</li>
+  <li>Quitting with unsaved changes asks whether to <b>Save</b>, <b>Discard</b> or
+      <b>Cancel</b>; without changes the file isn't touched.</li>
   <li><b>View → Minimize to Tray on Close</b> chooses whether the window's close button
       keeps the program running in the tray or quits it.</li>
 </ul>

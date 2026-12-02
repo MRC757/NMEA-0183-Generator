@@ -132,6 +132,18 @@ STANDARD_SENTENCES: List[NmeaSentenceDef] = [
         NmeaFieldDef("sv1_elev", "SV1 Elevation", units="deg", default=""),
         NmeaFieldDef("sv1_az", "SV1 Azimuth", units="deg", default=""),
         NmeaFieldDef("sv1_snr", "SV1 SNR", units="dB", default=""),
+        NmeaFieldDef("sv2_prn", "SV2 PRN", default=""),
+        NmeaFieldDef("sv2_elev", "SV2 Elevation", units="deg", default=""),
+        NmeaFieldDef("sv2_az", "SV2 Azimuth", units="deg", default=""),
+        NmeaFieldDef("sv2_snr", "SV2 SNR", units="dB", default=""),
+        NmeaFieldDef("sv3_prn", "SV3 PRN", default=""),
+        NmeaFieldDef("sv3_elev", "SV3 Elevation", units="deg", default=""),
+        NmeaFieldDef("sv3_az", "SV3 Azimuth", units="deg", default=""),
+        NmeaFieldDef("sv3_snr", "SV3 SNR", units="dB", default=""),
+        NmeaFieldDef("sv4_prn", "SV4 PRN", default=""),
+        NmeaFieldDef("sv4_elev", "SV4 Elevation", units="deg", default=""),
+        NmeaFieldDef("sv4_az", "SV4 Azimuth", units="deg", default=""),
+        NmeaFieldDef("sv4_snr", "SV4 SNR", units="dB", default=""),
     ]),
 
     NmeaSentenceDef("GBS", "GPS Satellite Fault Detection", category="Satellites", fields=[

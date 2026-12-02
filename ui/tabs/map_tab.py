@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
 
 from config.app_config import AppConfig
 from core.ais_sim import STATUS_UNDERWAY
+from core import eais
+from core.ais_crypto import HAS_CRYPTO, key_error
 from core.udp_manager import UdpManager
 from core.map_data import load_map, default_map_path
 from core.ship_sim import (
@@ -579,6 +581,31 @@ class MapTab(QWidget):
         for b in (add_btn, edit_btn, del_btn, clear_btn):
             row.addWidget(b)
         cl.addLayout(row)
+        keys_row = QHBoxLayout()
+        keys_btn = QPushButton("🔑 Keys…")
+        keys_btn.setToolTip("AES-128 keys for encrypted (USCG EAIS) contacts")
+        keys_btn.clicked.connect(self._ais_edit_keys)
+        keys_row.addWidget(keys_btn)
+        self._ais_enc_status = QLabel("")
+        self._ais_enc_status.setWordWrap(True)
+        keys_row.addWidget(self._ais_enc_status, 1)
+        cl.addLayout(keys_row)
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(QLabel("EAIS format:"))
+        self._ais_format = QComboBox()
+        self._ais_format.addItem("v5.4 (2017) - msg 26, FID 38/39", eais.FORMAT_V54)
+        self._ais_format.addItem("v5 (2016) - msg 25, FID 11/12", eais.FORMAT_V5)
+        self._ais_format.setToolTip(
+            "USCG Encrypted AIS format for encrypted contacts; pick the one the\n"
+            "ECDIS implements. Both use AES-128-ECB and a CRC-16.\n"
+            "- v5.4 (8 May 2017): AIS message 26 (2 slots), FID 38 situation report,\n"
+            "  FID 39 static data; DAC/FID in clear, CRC over the ciphertext.\n"
+            "- v5 (25 Jul 2016): AIS message 25 (1 slot), FID 11 situation report,\n"
+            "  FID 12 static data; FID and CRC inside the encrypted block.")
+        self._ais_format.setCurrentIndex(max(0, self._ais_format.findData(self._ais.eais_format)))
+        self._ais_format.currentIndexChanged.connect(self._on_eais_format_changed)
+        fmt_row.addWidget(self._ais_format, 1)
+        cl.addLayout(fmt_row)
         lay.addWidget(contacts, 1)
 
         rnd = QGroupBox("Random traffic")
@@ -600,6 +627,20 @@ class MapTab(QWidget):
         rem_rnd.clicked.connect(self._ais_remove_random)
         rl.addWidget(rem_rnd)
         lay.addWidget(rnd)
+        enc_row = QHBoxLayout()
+        enc_row.addWidget(QLabel("Encrypted:"))
+        self._ais_enc_pct = QSpinBox()
+        self._ais_enc_pct.setRange(0, 100)
+        self._ais_enc_pct.setSuffix(" %")
+        self._ais_enc_pct.setValue(max(0, min(100, int(self._ais.random_encrypted_pct))))
+        self._ais_enc_pct.setToolTip("Share of new random contacts sent encrypted "
+                                     "(USCG EAIS) with the first enabled key")
+        self._ais_enc_pct.valueChanged.connect(
+            lambda v: setattr(self._ais, "random_encrypted_pct", int(v)))
+        enc_row.addWidget(self._ais_enc_pct)
+        enc_row.addWidget(QLabel("of new random contacts"))
+        enc_row.addStretch()
+        lay.insertLayout(lay.indexOf(rnd) + 1, enc_row)
 
         hint = QLabel("Right-click the map to add a contact there · drag a contact "
                       "to move its start position · right-click a contact to edit it. "
@@ -660,13 +701,35 @@ class MapTab(QWidget):
             text = (f"Sending to {n} output{'s' if n != 1 else ''} while the engine "
                     "runs (realistic ITU-R M.1371 report rates).")
         self._ais_tx_status.setText(text)
+        self._update_ais_enc_status()
+
+    def _update_ais_enc_status(self) -> None:
+        if not hasattr(self, "_ais_enc_status"):
+            return
+        enc = [t for t in self._ais.targets if t.encrypted]
+        usable = [k for k in self._ais.keys if k.enabled and not key_error(k.key_hex)]
+        problem = self._engine.ais.encryption_problem
+        if enc and not HAS_CRYPTO:
+            text, warn = "⚠ 'cryptography' library missing: encrypted contacts aren't sent", True
+        elif enc and not usable:
+            text, warn = "⚠ No enabled key: encrypted contacts aren't sent", True
+        elif problem:
+            text, warn = "⚠ " + problem, True
+        elif enc:
+            text, warn = (f"🔒 {len(enc)} encrypted contact{'s' if len(enc) != 1 else ''} · "
+                          f"{len(usable)} key{'s' if len(usable) != 1 else ''} enabled"), False
+        else:
+            text, warn = f"{len(usable)} key{'s' if len(usable) != 1 else ''} enabled", False
+        self._ais_enc_status.setText(text)
+        self._ais_enc_status.setStyleSheet("color: #c0392b;" if warn else "color: gray;")
 
     # --- map updates --------------------------------------------------------------
 
     def _contact_views(self):
         return [SimpleNamespace(mmsi=c.mmsi, lat=c.lat, lon=c.lon, cog=c.cfg.cog,
                                 sog=c.cfg.sog, status=c.cfg.status,
-                                ais_class=c.cfg.ais_class, name=c.cfg.name)
+                                ais_class=c.cfg.ais_class, name=c.cfg.name,
+                                encrypted=c.cfg.encrypted)
                 for c in self._engine.ais.contacts]
 
     def _on_ais_changed(self) -> None:
@@ -701,14 +764,17 @@ class MapTab(QWidget):
                 rng = f"{rhumb_distance_nm(own.lat, own.lon, c.lat, c.lon):.1f}"
                 brg = f"{rhumb_bearing(own.lat, own.lon, c.lat, c.lon):03.0f}°"
             values = [
-                t.name or str(t.mmsi),
+                ("🔒 " if t.encrypted else "") + (t.name or str(t.mmsi)),
                 f"{STATUS_SHORT.get(t.status, t.status)} {t.ais_class}",
                 f"{t.sog:.1f}" if t.status == STATUS_UNDERWAY else "0.0",
                 rng, brg,
             ]
             tip = (f"{t.name or '(no name)'}\nMMSI {t.mmsi} · Class {t.ais_class} · "
                    f"{STATUS_LABELS.get(t.status, t.status)}"
-                   + ("\nRandom contact (replaced if it leaves the area)" if t.random else ""))
+                   + ("\nRandom contact (replaced if it leaves the area)" if t.random else "")
+                   + (f"\nEncrypted (USCG EAIS) with key: "
+                      f"{(self._engine.ais.key_for(t).name if self._engine.ais.key_for(t) else 'none available')}"
+                      if t.encrypted else ""))
             for col, v in enumerate(values):
                 item = self._ais_table.item(r, col)
                 if item is None:
@@ -720,6 +786,7 @@ class MapTab(QWidget):
                 self._ais_table.selectRow(r)
         self._ais_table.blockSignals(False)
         self._ais_table_dirty = False
+        self._update_ais_enc_status()
 
     def _selected_ais_mmsi(self) -> Optional[int]:
         model = self._ais_table.selectionModel()
@@ -760,7 +827,8 @@ class MapTab(QWidget):
 
     def _ais_add(self, lat: float, lon: float) -> None:
         dlg = AisContactDialog(self, lat=lat, lon=lon, mmsi=self._engine.ais.next_mmsi(),
-                               used_mmsis=[t.mmsi for t in self._ais.targets])
+                               used_mmsis=[t.mmsi for t in self._ais.targets],
+                               keys=self._ais.keys)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         t = dlg.result_target()
@@ -773,7 +841,8 @@ class MapTab(QWidget):
         if old is None:
             return
         dlg = AisContactDialog(self, target=old,
-                               used_mmsis=[t.mmsi for t in self._ais.targets])
+                               used_mmsis=[t.mmsi for t in self._ais.targets],
+                               keys=self._ais.keys)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         new = dlg.result_target()
@@ -828,6 +897,27 @@ class MapTab(QWidget):
             return
         t.lat, t.lon = round(lat, 6), round(lon, 6)
         self._engine.ais_contacts_changed(mmsi, reposition=True)
+
+    def _on_eais_format_changed(self, _index: int) -> None:
+        self._ais.eais_format = self._ais_format.currentData() or eais.FORMAT_V54
+        # Encrypted contacts resend their static data in the new format
+        for t in self._ais.targets:
+            if t.encrypted:
+                self._engine.ais.contact_changed(t.mmsi, reposition=False)
+
+    def _ais_edit_keys(self) -> None:
+        from ui.dialogs.ais_keys_dialog import AisKeysDialog
+        dlg = AisKeysDialog(self, self._ais.keys)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._ais.keys = dlg.result_keys()
+        # Encrypted contacts resend their static data with the new key
+        for t in self._ais.targets:
+            if t.encrypted:
+                self._engine.ais.contact_changed(t.mmsi, reposition=False)
+        self._engine.ais_contacts_changed()
+        self._ais_table_dirty = True
+        self._refresh_ais_table()
 
     def _ais_add_random(self) -> None:
         n = self._ais_count.value()

@@ -10,10 +10,12 @@ from typing import Iterable, Optional
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox,
     QDoubleSpinBox, QComboBox, QMessageBox, QVBoxLayout, QLabel, QHBoxLayout,
+    QCheckBox,
 )
 
-from config.app_config import AisTargetConfig
+from config.app_config import AisKeyConfig, AisTargetConfig
 from core.ais_sim import SHIP_TYPES, STATUS_ANCHORED, STATUS_MOORED, STATUS_UNDERWAY
+from core.eais_assets import ASSET_TYPES, OP_STATUSES, asset_label
 
 STATUS_CHOICES = [
     (STATUS_UNDERWAY, "Under way (moving)"),
@@ -26,7 +28,7 @@ class AisContactDialog(QDialog):
 
     def __init__(self, parent=None, target: Optional[AisTargetConfig] = None,
                  lat: float = 0.0, lon: float = 0.0, mmsi: int = 0,
-                 used_mmsis: Iterable[int] = ()):
+                 used_mmsis: Iterable[int] = (), keys: Iterable[AisKeyConfig] = ()):
         super().__init__(parent)
         self._editing = target is not None
         self._used = set(used_mmsis) - ({target.mmsi} if target else set())
@@ -123,6 +125,47 @@ class AisContactDialog(QDialog):
         self._dest.setPlaceholderText("Optional (Class A)")
         form.addRow("Destination:", self._dest)
 
+        self._enc = QCheckBox("Encrypted (USCG EAIS)")
+        self._enc.setChecked(t.encrypted)
+        self._enc.setToolTip(
+            "Send this contact only as USCG Encrypted AIS (DAC 366, AES-128-ECB): a "
+            "situation report every 15/30 s and static data every 6 min, in the "
+            "EAIS format chosen on the AIS tab (v5.4: FID 38/39, v5: FID 11/12). "
+            "An ECDIS with the matching key shows it; the name is limited to 15 characters.")
+        form.addRow("", self._enc)
+        self._key = QComboBox()
+        self._key.addItem("First enabled key", "")
+        for k in keys:
+            self._key.addItem(f"{k.name}{'' if k.enabled else '  (disabled)'}", k.name)
+        idx = self._key.findData(t.key_name)
+        if idx < 0 and t.key_name:
+            self._key.addItem(f"{t.key_name}  (missing)", t.key_name)
+            idx = self._key.count() - 1
+        self._key.setCurrentIndex(max(0, idx))
+        self._key_label = QLabel("Key:")
+        form.addRow(self._key_label, self._key)
+
+        self._asset = QComboBox()
+        for code, _label in ASSET_TYPES:
+            self._asset.addItem(asset_label(code), code)
+        idx = self._asset.findData(t.asset_type)
+        if idx < 0:
+            self._asset.addItem(asset_label(t.asset_type), t.asset_type)
+            idx = self._asset.count() - 1
+        self._asset.setCurrentIndex(idx)
+        self._asset.setToolTip("EAIS asset type (IDD Appendix 1), sent in the static data report")
+        self._asset_label = QLabel("Asset type:")
+        form.addRow(self._asset_label, self._asset)
+
+        self._op = QComboBox()
+        for code, label in OP_STATUSES:
+            self._op.addItem(f"{code} - {label}", code)
+        self._op.setCurrentIndex(max(0, self._op.findData(t.op_status)))
+        self._op.setToolTip("EAIS operational status, sent in each situation report")
+        self._op_label = QLabel("Op status:")
+        form.addRow(self._op_label, self._op)
+        self._enc.toggled.connect(self._update_key_enabled)
+
         layout.addLayout(form)
         hint = QLabel("Moored and anchored contacts report 0 kn; the course "
                       "sets which way they point.")
@@ -136,6 +179,7 @@ class AisContactDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self._update_motion_enabled()
+        self._update_key_enabled()
         self._random = t.random
 
     def _update_motion_enabled(self) -> None:
@@ -143,6 +187,12 @@ class AisContactDialog(QDialog):
         self._sog.setEnabled(moving)
         self._sog_label.setEnabled(moving)
         self._cog_label.setText("Course:" if moving else "Heading:")
+
+    def _update_key_enabled(self) -> None:
+        on = self._enc.isChecked()
+        for w in (self._key, self._key_label, self._asset, self._asset_label,
+                  self._op, self._op_label):
+            w.setEnabled(on)
 
     def _accept(self) -> None:
         text = self._mmsi.text().strip()
@@ -172,4 +222,8 @@ class AisContactDialog(QDialog):
             sog=round(self._sog.value(), 1) if status == STATUS_UNDERWAY else 0.0,
             destination=self._dest.text().strip().upper(),
             random=False,      # edited or placed by the operator: never respawned
+            encrypted=self._enc.isChecked(),
+            key_name=self._key.currentData() if self._enc.isChecked() else "",
+            asset_type=int(self._asset.currentData()),
+            op_status=int(self._op.currentData()),
         )

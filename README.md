@@ -31,6 +31,7 @@ Output follows the **NMEA 0183 version 2.3** sentence layouts (see
 | **Configuration files** | File → Open / Save / Save As / Open Recent; save setups anywhere and switch between them. The last-used file reopens at launch (default: `%USERPROFILE%\.nmea_tool\nmea_tool_config.json`) |
 | **Ship simulator on a map** | Built-in North America map with major rivers (no download). Click to lay waypoints; a simulated ship sails them with realistic turns and drives position, heading, speed and depth sentences |
 | **ECDIS on the same PC** | One-click setup sends NMEA and AIS over the network loopback (127.0.0.1) to an ECDIS running on this computer, and checks that it's listening |
+| **Encrypted AIS (USCG EAIS)** | Contacts can be sent as USCG Encrypted AIS, DAC 366, AES-128-ECB with CRC-16: v5.4 (message 26, FID 38/39) or v5 2016 (message 25, FID 11/12); AES-128 key manager |
 | **Simulated AIS traffic** | Add moored, anchored and moving AIS contacts on the map, or N random contacts within 20 NM; sends `!AIVDM` messages 1, 5, 18 and 24 at realistic ITU-R M.1371 rates |
 | **Computer clock time** | GGA, RMC, GLL, ZDA and other time-bearing sentences take UTC time/date from the PC clock (per-sentence toggle on the Fields tab) |
 | **Zero end-user install** | Portable folder built with PyInstaller — unzip and run |
@@ -62,8 +63,12 @@ nmea_tool/
 │   ├── nmea_sentences.py            Full standard sentence + field definitions
 │   ├── nmea_time.py                 Fills time/date fields from the PC clock
 │   ├── ship_sim.py                  Simulated ship: route following, turns, NMEA fields
+│   ├── gnss_sim.py                  Simulated satellites so GGA, GSA and GSV agree
 │   ├── ais.py                       AIS message encoding (types 1, 5, 18, 24) to !AIVDM
 │   ├── ais_sim.py                   Simulated AIS contacts, random traffic, report schedule
+│   ├── ais_crypto.py                EAIS crypto: AES-128-ECB, CRC-16, keys
+│   ├── eais.py                      USCG EAIS v5.4 (msg 26, FID 38/39) and v5 (msg 25, FID 11/12; FID 10) encode/decode
+│   ├── eais_assets.py               EAIS asset types and operational status codes
 │   ├── water_mask.py                Land/water test used to place random contacts
 │   ├── map_data.py                  Bundled map file format, Mercator projection, loader
 │   ├── com_port_manager.py          Multi-port COM I/O (pyserial + threading)
@@ -75,6 +80,7 @@ nmea_tool/
 │   ├── dialogs/
 │   │   ├── custom_sentence_editor.py   Custom / proprietary sentence builder
 │   │   ├── ais_contact_dialog.py    Add / edit an AIS contact
+│   │   ├── ais_keys_dialog.py       EAIS AES-128 key manager
 │   │   └── ecdis_setup_dialog.py    Same-PC ECDIS (loopback) quick setup
 │   ├── widgets/
 │   │   └── map_view.py              Zoomable map, waypoints, ship symbol
@@ -95,7 +101,8 @@ nmea_tool/
 │   └── map/north_america.bin        Bundled base map (built from Natural Earth)
 │
 ├── tools/
-│   └── build_map_data.py            Developer tool that rebuilds the bundled map
+│   ├── build_map_data.py            Developer tool that rebuilds the bundled map
+│   └── package_release.py           Checks the version and zips a built release
 │
 └── tests/
     ├── run_editor_standalone.py     Launch Custom Sentence Editor without full app
@@ -103,6 +110,12 @@ nmea_tool/
     ├── test_clock_and_config.py     Unit tests — PC clock fields, config files
     ├── test_ship_sim.py             Unit tests — ship navigation, turns, NMEA fields
     ├── test_ais.py                  Unit tests — AIS encoding, contacts, random traffic
+    ├── test_ais_crypto.py           Unit tests — USCG EAIS crypto, v5.4 and v5 messages, rates
+    ├── test_gnss_sim.py             Unit tests — simulated satellites, GSA/GSV
+    ├── test_host_check.py           Unit tests — host address checks on Apply
+    ├── test_quit_prompt.py          UI tests — save-on-quit prompt, window geometry
+    ├── test_monitor_tab.py          UI tests — monitor batching
+    ├── test_sentence_defs.py        Unit tests — sentence definitions and defaults
     ├── test_loopback.py             Tests — same-PC ECDIS over 127.0.0.1, port safety
     ├── test_connections_tab.py      UI tests — connection table editing
     └── test_custom_sentence_editor.py  Unit tests — editor dialog logic
@@ -173,13 +186,38 @@ python tests/run_editor_standalone.py
 Run on your Windows development machine (with the virtual environment active):
 
 ```bat
-python -m PyInstaller nmea_tool.spec --clean
+python -m PyInstaller nmea_tool.spec --clean --noconfirm
+python tools/package_release.py
 ```
 
-Output: `dist\NMEA_Tool\` (run `NMEA_Tool.exe` inside it).
+Output: `dist\NMEA_Tool\` (run `NMEA_Tool.exe` inside it) and
+`dist\NMEA_Tool_v<version>_Windows_x64.zip`. Copy the zip to any Windows
+10/11 machine and unzip it — no Python, no pip, no installs of any kind
+required there. The build leaves out Qt components the app doesn't use (QML/
+Quick, PDF, network/TLS), keeping it around 105 MB.
 
-Zip the whole `dist\NMEA_Tool\` folder and copy it to any Windows 10/11
-machine — no Python, no pip, no installs of any kind required there.
+`tools/package_release.py` checks that `main.py` and `version_info.txt` carry
+the same version, then zips the build (`--check-only` just compares versions).
+
+### Building and releasing on GitHub
+
+The **Build** workflow (`.github/workflows/build.yml`) runs the tests, builds
+the app with PyInstaller, checks it starts, and zips it:
+
+- **Actions → Build → Run workflow** builds from `main`; download the zip from
+  the run's *Artifacts*.
+- **Pushing a version tag** publishes a GitHub Release with the zip:
+
+  ```bat
+  rem bump the version in main.py and version_info.txt, commit, then:
+  git tag -a v1.2.0 -m "NMEA Tool v1.2.0"
+  git push origin v1.2.0
+  ```
+
+  The workflow refuses to release if the tag doesn't match the version in
+  `main.py` and `version_info.txt`.
+
+The **Tests** workflow runs the test suite on every push and pull request.
 
 ---
 
@@ -194,8 +232,11 @@ machine — no Python, no pip, no installs of any kind required there.
 | **File → Save Configuration** | Ctrl+S | Save to the file named in the window title |
 | **File → Save Configuration As...** | Ctrl+Shift+S | Choose a folder and file name |
 
-The app reopens the last-used file at launch. Quitting (File → Exit, or the
-tray menu's Quit) also saves to the current file.
+The app reopens the last-used file at launch. When you quit (File → Exit,
+the tray menu's Quit, or the close button when not minimizing to the tray)
+with unsaved changes, you're asked to **Save**, **Discard** or **Cancel**;
+without changes, the configuration file isn't touched. Window size and
+position are remembered separately in `app_state.json`.
 
 ### Connections tab
 
@@ -206,6 +247,12 @@ Saving the file also stores what the tables show, even without Apply.
 
 To remove a row, click its row number or any field in it, then press
 **− Remove Selected**.
+
+**Host / IP** is checked as you type: an invalid address (for example
+`192.168..61`) turns the field red. **Apply Changes** refuses to apply while an
+enabled endpoint's host is invalid or can't be found, and lists the problems.
+An endpoint whose host can't be resolved shows red, not green, with the reason
+in the Monitor.
 
 UDP endpoints are **send-only by default**. To receive from a device, tick
 **Receive**; it listens on the **Listen Port** (`same` = the Remote Port, as
@@ -255,6 +302,25 @@ Troubleshooting:
 | Another program shows ✓ | Something else holds that port; use the port the ECDIS is configured for |
 
 Windows Firewall doesn't normally affect traffic to `127.0.0.1`.
+
+### Simulated satellites (GGA, GSA, GSV agree)
+
+GSA and GSV are generated from a simulated GPS constellation (option
+**Simulated satellites** on the Fields tab, on by default):
+
+- The number of satellites used and the HDOP come from the **GGA** sentence's
+  *Number of Satellites* and *HDOP* fields (or GNS if there is no GGA;
+  defaults 8 and 1.0). Edit them there and GSA/GSV follow.
+- **GSA** lists exactly those satellites (up to its 12 slots) as used, with
+  the same HDOP, VDOP ≈ 1.4 × HDOP and PDOP = √(HDOP² + VDOP²); the fix mode
+  is 3D with 4 or more satellites.
+- **GSV** shows the used satellites plus three low ones that are in view but
+  not used, four per sentence, sent as as many GSV sentences as needed (each
+  its own datagram and Monitor line). Elevations and azimuths drift slowly
+  with the PC clock.
+
+Untick the option to send typed values instead. GSV now has fields for all
+four satellite blocks; empty trailing blocks are left out.
 
 ### Computer clock
 
@@ -352,6 +418,127 @@ AIS transmissions.
   channels A and B. While the simulation is paused, contacts hold position
   and report 0 kn.
 - Contacts and AIS settings are saved in the configuration file.
+
+### Encrypted AIS (USCG EAIS)
+
+A contact marked **Encrypted (USCG EAIS)** in its dialog is sent **only** as
+USCG Encrypted AIS (DAC 366). It sends no plain AIS, the way a transponder
+in *Restricted* mode behaves. Other contacts stay plain on the same output.
+**Encrypted %** under *Random traffic* makes that share of new random
+contacts encrypted. Encrypted contacts are drawn in blue with **[E]** and
+marked 🔒 in the contact list.
+
+**EAIS format** on the AIS tab picks which published version of the *EAIS
+Interface Design Description* (Distribution A) to send. Choose the one the
+ECDIS implements:
+
+| | **v5.4** (8 May 2017, default) | **v5** (25 July 2016) |
+|---|---|---|
+| Situation report (SITREP) | **FID 38** | **FID 11** |
+| Static data report | **FID 39** | **FID 12** |
+| AIS message | 26, structured, 224 bits (2 slots) | 25, unstructured, 168 bits (1 slot) |
+| In clear | header, DAC 366, FID | header only |
+| Encrypted (AES-128-ECB, 128 bits) | version … fields … zero padding | FID, version … fields, CRC |
+| CRC-16 | after the ciphertext, over DAC … ciphertext (computed after encryption) | inside the encrypted block, over FID … last field (computed before encryption) |
+| `!AIVDM` sentence | 1 sentence, 38 payload characters | 1 sentence, 28 payload characters |
+
+Both formats carry the same fields:
+
+- **Situation report:** version, UTC minute and 10-second time, vessel flag,
+  longitude, latitude, altitude, COG, SOG and operational status. It is sent
+  every 15 s, or every 30 s once the contact has been below 3 kn for
+  3 minutes.
+- **Static data:** version, asset name (15 characters), asset type (IDD
+  Appendix 1) and DTE. It is sent every 6 minutes.
+
+v5.4 message 26 layout:
+
+```
+type 26 | repeat | MMSI | dest. indicator 0 | binary flag 1      (40 bits, clear)
+DAC 366 | FID 38/39                                             (16 bits, clear)
+payload, AES-128-ECB                                            (128 bits)
+CRC-16 over DAC..ciphertext | spare 4 | comm state 20            (40 bits)
+```
+
+v5 message 25 layout:
+
+```
+type 25 | repeat | MMSI | dest. indicator 0 | binary flag 0      (40 bits, clear)
+FID 11/12 | version | fields | CRC-16, all AES-128-ECB           (128 bits)
+```
+
+- **Cipher:** AES-128 in ECB mode, as the IDD requires for STEDS payloads.
+  There is no IV and no cipher padding; the message layout fills exactly
+  128 bits.
+- **CRC:** the RFC 1662 FCS-16 (polynomial 0x1021, seed 0xFFFF, final XOR
+  0xFFFF, reflected), with its bytes swapped.
+- **Destination indicator (v5.4):** the IDD says "set to 1" but gives the
+  destination ID 0 bits. The 224-bit total only works without one, so 0
+  (broadcast) is sent.
+- **FID numbers in v5:** v5's usage note says "the FID 11 static data
+  report … matched to the FID 10 message". The numbers are wrong: static
+  data is FID 12 and the SITREP is FID 11. **FID 10** is the *unencrypted
+  message acknowledgement* (AIS message 8, 132 bits), which is a reply to an
+  addressed STEDS message. `core/eais.py` can encode and decode it
+  (`ack_bits`), but the generator doesn't send it on its own because it
+  receives no addressed messages to acknowledge.
+- **Asset type and operational status:** set in the contact dialog. The
+  name is cut to 15 characters. The SITREP has no heading, nav status or
+  ROT, so an ECDIS draws the contact using COG.
+- **Over-the-air rekeying** (FIDs 19–35) is not implemented.
+
+**🔑 Keys…** on the AIS tab manages AES-128 keys (32 hex characters, or 16
+ASCII characters; *Generate key* makes a random one). Each contact uses its
+chosen key or the first enabled key. EAIS traffic carries no key ID: enter
+the same key on the ECDIS by hand. New configurations include a test key
+(`0123456789ABCDEF0123456789ABCDEF`). **Use test or training keys only,
+never operational keys.**
+
+Notes:
+
+- If no enabled, valid key is available, encrypted contacts aren't sent and
+  the AIS tab shows a warning. Keys from older versions of this program
+  that are 64 hex characters (AES-256) are flagged as invalid.
+- Requires the `cryptography` package (OpenSSL-backed), included in the
+  built program.
+
+#### Sources for the EAIS format
+
+The message formats come from the U.S. Coast Guard's *Encrypted Automatic
+Identification System (EAIS) Interface Design Description (IDD)*. Both
+versions below are marked **Distribution Statement A: Approved for Public
+Release**.
+
+- **[EAIS IDD v5.4, 8 May 2017](https://www.e-navigation.nl/sites/default/files/asm_files/eais_idd_v5_4_8may17_1.pdf)**
+  (USCG C3CEN, LCDR M. V. Kempe). Copy hosted by the IALA/e-Navigation
+  ASM register.
+- **[EAIS IDD v5, 25 July 2016](https://govtribe.com/file/government-file/hscg4416r001000-eais-idd-v5-final-dot-pdf)**
+  (USCG C3CEN, file `EAIS_IDD_v5_FINAL.pdf`, solicitation HSCG4416R0010).
+- **ASM register entries:**
+  [Situation Report (SITREP), encrypted, DAC 366 FI 38](https://www.e-navigation.nl/content/situation-report-sitrep-vessels-and-aircraft-encrypted)
+  and [Static Data Report, encrypted, DAC 366 FI 39](https://www.e-navigation.nl/content/static-data-report-encrypted).
+  The register marks FI 56/57 (message 8) and message 25 FI 0/1 as
+  deprecated.
+- **[RFC 1662](https://www.rfc-editor.org/rfc/rfc1662) Appendix C.2:** the
+  CRC-16 the IDD names.
+
+| What | v5.4 (2017) | v5 (2016) | Code |
+|---|---|---|---|
+| Cipher: AES-128, ECB mode | p.6 "AES Encryption" (FIDs 9, 11, 12, 38, 39 use ECB) | p.99 Annex 5 says only "AES"; ECB comes from v5.4 p.6, which still lists FIDs 11 and 12 | `core/ais_crypto.py` |
+| CRC-16 parameters and byte swap | p.5 "CRC Checksum Computation" | p.4 Annex 1 | `core/ais_crypto.py` (`fcs16`, `eais_crc`) |
+| What the CRC covers | p.5: DAC … ciphertext, after encryption (FID 38/39) | p.4: FID … field before the CRC, before encryption | `core/eais.py` |
+| Situation report | §2.25, FID 38, msg 26, pp.93–94 | §2.2, FID 11, msg 25, pp.8–9 | `core/eais.py` |
+| Static data report | §2.26, FID 39, msg 26, pp.95–96 | §2.3, FID 12, msg 25, pp.10–11 | `core/eais.py` |
+| Unencrypted acknowledgement | — (FID 10 removed in v5.1) | §2.1.4, FID 10, msg 8, p.7 | `core/eais.py` (`ack_bits`) |
+| Reporting rates (15 s / 30 s / 6 min) | §2.25.2, §2.26.2 | §2.2.2, §2.3.2 | `core/ais_sim.py` |
+| Restricted mode (EAIS only) | Annex 1 p.4 | Annex 1 p.4 | `core/ais_sim.py` |
+| Asset types | Appendix 1, pp.106–108 | Appendix 1, pp.100–102 | `core/eais_assets.py` |
+| Operational status codes | §2.25.3 | §2.2.3 | `core/eais_assets.py` |
+| NMEA output (`!AIVDM`, "AI" talker) | Annex 3, pp.97–98 | Annex 3, pp.91–92 | `core/ais.py` |
+
+The two places where this program interprets the documents rather than
+copying them (the v5.4 destination indicator, and the v5 FID 10/11/12
+numbering) are explained in the notes above.
 
 ### Close button and system tray
 
@@ -561,6 +748,7 @@ required, but it's credited in the app.
 |---|---|---|---|
 | PySide6 | ≥6.6 | Qt UI framework | ❌ Bundled by PyInstaller |
 | pyserial | ≥3.5 | COM port access | ❌ Bundled by PyInstaller |
+| cryptography | ≥42.0 | Encrypted AIS (AES via OpenSSL) | ❌ Bundled by PyInstaller |
 | PyInstaller | ≥6.0 | Build EXE | Developer only |
 | pytest | ≥8.0 | Testing | Developer only |
 

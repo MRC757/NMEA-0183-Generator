@@ -19,7 +19,7 @@ from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QItemSelectionMo
 from PySide6.QtGui import QColor
 
 from config.app_config import AppConfig, ComPortConfig, UdpEndpointConfig
-from core.udp_manager import UdpManager, is_local_host
+from core.udp_manager import UdpManager, host_error, is_local_host, resolve_host
 
 W = TypeVar("W", bound=QWidget)
 
@@ -455,7 +455,11 @@ class ConnectionsTab(QWidget):
             local_port = self._cell(u, row, UDP_LOCAL, QSpinBox).value()
             listen = self._cell(u, row, UDP_LISTEN, QSpinBox).value()
             recv = self._cell(u, row, UDP_RECV, QCheckBox)
-            local = is_local_host(host)
+            host_edit = self._cell(u, row, UDP_HOST, QLineEdit)
+            err = host_error(host)
+            host_edit.setStyleSheet("background: #fdecea;" if err else "")
+            host_edit.setToolTip(err or "")
+            local = is_local_host(host) if not err else False
             unsafe_listen = local and listen in (0, port)
             recv.blockSignals(True)
             if unsafe_listen and recv.isChecked():
@@ -530,8 +534,31 @@ class ConnectionsTab(QWidget):
         self._flash_status(f"✓ Sending to the ECDIS on this PC: NMEA UDP {nmea_port}"
                            + (f", AIS UDP {ais_port}" if ais_port else ""))
 
+    def host_problems(self) -> List[str]:
+        """Invalid or unresolvable hosts on enabled UDP rows (empty = all good)."""
+        u = self._udp_table
+        problems = []
+        for row in range(u.rowCount()):
+            if not self._cell(u, row, UDP_ENABLED, QCheckBox).isChecked():
+                continue
+            host = self._cell(u, row, UDP_HOST, QLineEdit).text().strip()
+            _addr, err = resolve_host(host)
+            if err:
+                problems.append(f"Row {row + 1}: {err}")
+        return problems
+
     def _apply_changes(self) -> None:
         """Read table values back into config and restart the engine."""
+        problems = self.host_problems()
+        if problems:
+            QMessageBox.warning(
+                self, "Check UDP Hosts",
+                "These endpoints have an invalid host, so nothing was applied:\n\n"
+                + "\n".join(problems)
+                + "\n\nFix the highlighted Host / IP fields, or untick Enabled, "
+                  "then press Apply Changes again.")
+            self._flash_status("✗ Not applied: invalid host")
+            return
         self.sync_to_config()
 
         self._engine.stop()

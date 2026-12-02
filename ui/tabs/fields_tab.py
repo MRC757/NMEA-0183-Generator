@@ -15,6 +15,7 @@ from config.app_config import AppConfig, NmeaSentenceConfig
 from core.nmea_sentences import SENTENCE_LOOKUP, NmeaFieldDef
 from core.nmea_time import CLOCK_FIELDS, sentence_uses_clock
 from core.ship_sim import SIM_FIELDS
+from core.gnss_sim import SAT_FIELDS
 
 
 class FieldsTab(QWidget):
@@ -75,6 +76,19 @@ class FieldsTab(QWidget):
         self._sim_cb.toggled.connect(self._on_sim_toggled)
         self._sim_cb.hide()
         right_layout.addWidget(self._sim_cb)
+
+        self._sat_cb = QCheckBox(
+            "Simulated satellites (consistent with GGA's satellite count and HDOP)"
+        )
+        self._sat_cb.setToolTip(
+            "When checked, GSA and GSV are generated from a simulated GPS\n"
+            "constellation: the number of satellites used and the HDOP come from\n"
+            "the GGA sentence (or GNS), so GGA, GSA and GSV always agree.\n"
+            "GSV is sent as several sentences when more than 4 are in view."
+        )
+        self._sat_cb.toggled.connect(self._on_sat_toggled)
+        self._sat_cb.hide()
+        right_layout.addWidget(self._sat_cb)
 
         # Standard fields table
         self._fields_table = QTableWidget(0, 4)
@@ -152,6 +166,7 @@ class FieldsTab(QWidget):
         self._sentence_label.setText("Select a sentence to edit its fields.")
         self._clock_cb.hide()
         self._sim_cb.hide()
+        self._sat_cb.hide()
         self._fields_table.setRowCount(0)
         self._std_preview_label.setText("")
         self._custom_group.hide()
@@ -183,6 +198,12 @@ class FieldsTab(QWidget):
         self._sim_cb.blockSignals(True)
         self._sim_cb.setChecked(cfg.use_ship_sim)
         self._sim_cb.blockSignals(False)
+
+        has_sat = not cfg.is_custom and cfg.sentence_id in SAT_FIELDS
+        self._sat_cb.setVisible(has_sat)
+        self._sat_cb.blockSignals(True)
+        self._sat_cb.setChecked(cfg.use_sat_sim)
+        self._sat_cb.blockSignals(False)
 
         if cfg.is_custom:
             self._fields_table.hide()
@@ -231,14 +252,17 @@ class FieldsTab(QWidget):
             clock_driven = cfg.use_system_time and field_def.name in CLOCK_FIELDS
             sim_driven = (cfg.use_ship_sim
                           and field_def.name in SIM_FIELDS.get(cfg.sentence_id, ()))
+            sat_driven = (cfg.use_sat_sim
+                          and field_def.name in SAT_FIELDS.get(cfg.sentence_id, ()))
 
-            if clock_driven or sim_driven:
+            if clock_driven or sim_driven or sat_driven:
                 # Show the stored value but lock it; clock/simulator supply the real one
                 value_item = QTableWidgetItem(current_value)
                 value_item.setFlags(value_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 value_item.setForeground(self.palette().placeholderText())
                 value_item.setToolTip("Set from the computer clock" if clock_driven
-                                      else "Set by the ship simulator (Map tab)")
+                                      else "Set by the ship simulator (Map tab)" if sim_driven
+                                      else "Set by the simulated satellites")
                 self._fields_table.setItem(row, 3, value_item)
             elif field_def.choices:
                 combo = QComboBox()
@@ -293,10 +317,17 @@ class FieldsTab(QWidget):
             cfg.use_ship_sim = checked
             self._load_fields(cfg)
 
+    def _on_sat_toggled(self, checked: bool) -> None:
+        cfg = self._current_cfg
+        if cfg and not cfg.is_custom:
+            cfg.use_sat_sim = checked
+            self._load_fields(cfg)
+
     def _on_clock_tick(self) -> None:
         cfg = self._current_cfg
         live = ((cfg.use_system_time and self._clock_cb.isVisible())
-                or (cfg.use_ship_sim and self._sim_cb.isVisible())) if cfg else False
+                or (cfg.use_ship_sim and self._sim_cb.isVisible())
+                or (cfg.use_sat_sim and self._sat_cb.isVisible())) if cfg else False
         if cfg and not cfg.is_custom and live and self.isVisible():
             self._update_std_preview(cfg)
 

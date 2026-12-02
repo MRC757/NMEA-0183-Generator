@@ -3,6 +3,9 @@ core/ais_sim.py
 Simulated AIS traffic: contacts that are moored, at anchor, or under way on
 a constant course and speed, plus randomly generated traffic around the
 own ship. Produces !AIVDM sentences on realistic ITU-R M.1371 schedules.
+Encrypted contacts send only USCG EAIS messages, as a transponder in
+Restricted mode would: v5.4 message 26 FID 38/39, or v5 (2016) message 25
+FID 11/12, per AisConfig.eais_format.
 
 Runs on the Qt main thread (stepped with the ship simulator's clock and
 polled by the engine's AIS timer), so it needs no locking. Pure Python.
@@ -15,8 +18,9 @@ import random
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from config.app_config import AisTargetConfig
-from core import ais
+from config.app_config import AisKeyConfig, AisTargetConfig
+from core import ais, eais
+from core.ais_crypto import HAS_CRYPTO, key_error
 from core.map_data import project, unproject
 from core.ship_sim import rhumb_distance_nm
 
@@ -32,7 +36,10 @@ NAV_STATUS = {
 }
 
 STATIC_INTERVAL_S = 360.0       # name / static data every 6 minutes
-FIRST_REPORT_SPREAD_S = 3.0     # stagger first transmissions of new contacts
+EAIS_FAST_S = 15.0              # EAIS SITREP at 3 kn or more
+EAIS_SLOW_S = 30.0              # ... below 3 kn for more than 3 minutes
+EAIS_SLOW_AFTER_S = 180.0
+FIRST_REPORT_SPREAD_S = 3.0    # stagger first transmissions of new contacts
 MIN_RANDOM_RANGE_NM = 0.5       # keep random contacts off the own ship
 
 # Common ITU ship type codes, shown in the contact dialog
@@ -55,6 +62,12 @@ def report_interval(ais_class: str, status: str, sog: float) -> float:
     if sog > 14.0:
         return 6.0
     return 10.0
+
+
+def eais_interval(sog: float, slow_for_s: float) -> float:
+    """EAIS SITREP interval (IDD v5.4 2.25.2): 30 s once SOG has been below
+    3 kn for more than 3 minutes, else 15 s."""
+    return EAIS_SLOW_S if sog < 3.0 and slow_for_s > EAIS_SLOW_AFTER_S else EAIS_FAST_S
 
 
 def rhumb_destination(lat: float, lon: float, bearing: float, dist_nm: float) -> Tuple[float, float]:
@@ -81,6 +94,7 @@ class AisContact:
     lon: float
     next_pos: Optional[float] = None
     next_static: Optional[float] = None
+    slow_since: Optional[float] = None    # when SOG dropped below 3 kn (EAIS rate)
 
     @property
     def mmsi(self) -> int:
@@ -157,6 +171,8 @@ class AisTraffic:
         self._contacts: Dict[int, AisContact] = {}
         self._channel = "A"
         self._seq = 0
+        # Why encrypted contacts couldn't be sent ('' when all is well)
+        self.encryption_problem = ""
         self.sync()
 
     # --- contacts -------------------------------------------------------------
@@ -189,6 +205,7 @@ class AisTraffic:
             c.lat, c.lon = c.cfg.lat, c.cfg.lon
         c.next_pos = None
         c.next_static = None
+        c.slow_since = None
 
     def reset(self) -> None:
         """Return every contact to its start position."""
@@ -308,6 +325,7 @@ class AisTraffic:
             beam_m=float(max(2, round(length * beam_ratio))), status=status,
             lat=round(pos[0], 6), lon=round(pos[1], 6), cog=cog, sog=sog,
             random=True,
+            encrypted=rng.random() * 100.0 < float(self.settings.random_encrypted_pct),
         )
 
     # --- transmission -----------------------------------------------------------
@@ -317,16 +335,53 @@ class AisTraffic:
         self._channel = "B" if ch == "A" else "A"
         return ch
 
+    def key_for(self, t: AisTargetConfig) -> Optional[AisKeyConfig]:
+        """The key an encrypted contact uses: its named key if enabled and
+        valid, else the first enabled valid key; None if there is none."""
+        usable = [k for k in self.settings.keys if k.enabled and not key_error(k.key_hex)]
+        if t.key_name:
+            named = next((k for k in usable if k.name == t.key_name), None)
+            if named is not None:
+                return named
+        return usable[0] if usable else None
+
     def _sentences(self, bits: str) -> List[str]:
         out = ais.encode(bits, self._next_channel(), self._seq)
         if len(out) > 1:
             self._seq = (self._seq + 1) % 10
         return out
 
-    def position_sentences(self, c: AisContact, second: int, running: bool = True) -> List[str]:
+    @property
+    def eais_format(self) -> str:
+        fmt = getattr(self.settings, "eais_format", eais.FORMAT_V54)
+        return fmt if fmt in eais.FORMATS else eais.FORMAT_V54
+
+    def _eais_key(self, t: AisTargetConfig) -> Optional[str]:
+        """Key hex for an encrypted contact, or None (and record why)."""
+        if not HAS_CRYPTO:
+            self.encryption_problem = ("Encrypted contacts aren't sent: the "
+                                       "'cryptography' library is missing.")
+            return None
+        key = self.key_for(t)
+        if key is None:
+            self.encryption_problem = ("Encrypted contacts aren't sent: add or "
+                                       "enable a valid AES-128 key (Keys...).")
+            return None
+        self.encryption_problem = ""           # updated whenever one is attempted
+        return key.key_hex
+
+    def position_sentences(self, c: AisContact, second: int, running: bool = True,
+                           minute: Optional[int] = None) -> List[str]:
         t = c.cfg
         # While the simulation is paused, contacts hold position and report 0 kn
         sog = t.sog if (running and t.status == STATUS_UNDERWAY) else 0.0
+        if t.encrypted:
+            key = self._eais_key(t)
+            if key is None:
+                return []
+            return self._sentences(eais.position_bits(self.eais_format, t.mmsi, key, c.lat,
+                                                      c.lon, sog, t.cog, minute, second,
+                                                      t.op_status))
         if t.ais_class == "B":
             bits = ais.msg18_bits(t.mmsi, c.lat, c.lon, sog, t.cog, t.cog, second=second)
         else:
@@ -338,6 +393,12 @@ class AisTraffic:
 
     def static_sentences(self, c: AisContact) -> List[str]:
         t = c.cfg
+        if t.encrypted:
+            key = self._eais_key(t)
+            if key is None:
+                return []
+            return self._sentences(eais.static_data_bits(self.eais_format, t.mmsi, key,
+                                                         t.name, t.asset_type))
         dims = ais.dimensions(t.length_m, t.beam_m)
         if t.ais_class == "B":
             return (self._sentences(ais.msg24a_bits(t.mmsi, t.name))
@@ -347,12 +408,25 @@ class AisTraffic:
                                              *dims, draught=draught,
                                              destination=t.destination))
 
-    def due_sentences(self, now: float, second: int, running: bool = True) -> List[str]:
-        """All sentences due at monotonic time `now` (seconds)."""
+    def _interval(self, c: AisContact, now: float, running: bool) -> float:
+        """Position report interval for a contact right now."""
+        t = c.cfg
+        if not t.encrypted:
+            return report_interval(t.ais_class, t.status, t.sog if running else 0.0)
+        sog = t.sog if (running and t.status == STATUS_UNDERWAY) else 0.0
+        if sog >= 3.0:
+            c.slow_since = None
+        elif c.slow_since is None:
+            c.slow_since = now
+        return eais_interval(sog, 0.0 if c.slow_since is None else now - c.slow_since)
+
+    def due_sentences(self, now: float, second: int, running: bool = True,
+                      minute: Optional[int] = None) -> List[str]:
+        """All sentences due at monotonic time `now` (seconds). second and
+        minute are the current UTC time (EAIS SITREPs carry both)."""
         out: List[str] = []
         for c in self.contacts:
-            t = c.cfg
-            interval = report_interval(t.ais_class, t.status, t.sog if running else 0.0)
+            interval = self._interval(c, now, running)
             if c.next_static is None:
                 c.next_static = now + self._rng.uniform(0, FIRST_REPORT_SPREAD_S)
             if c.next_pos is None:
@@ -361,7 +435,7 @@ class AisTraffic:
                 out += self.static_sentences(c)
                 c.next_static = now + STATIC_INTERVAL_S
             if now >= c.next_pos:
-                out += self.position_sentences(c, second, running)
+                out += self.position_sentences(c, second, running, minute)
                 c.next_pos = now + interval
             elif c.next_pos - now > interval:
                 c.next_pos = now + interval     # speed went up: report sooner

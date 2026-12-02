@@ -171,14 +171,19 @@ class TestParseSentence:
         result = parse_sentence(raw)
         assert result is not None
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "Known bug: proprietary $P sentences are split into talker 'PG' + 'RME'; "
-        "expected 'P' + 'GRME'. Remove this marker when the parser is fixed."))
     def test_proprietary_sentence(self):
         raw = "$PGRME,3.0,M,4.0,M,5.0,M*20"
         result = parse_sentence(raw)
         assert result is not None
+        assert result["talker_id"] == "P"
         assert result["sentence_id"] == "GRME"
+
+    def test_standard_and_ais_talkers_unchanged(self):
+        for raw, talker, sid in (("$GPGGA,1*00", "GP", "GGA"), ("$HEHDT,1.0,T*00", "HE", "HDT"),
+                                 ("!AIVDM,1,1,,A,15M67FC000G?ufbE`FepT@3n00Sa,0*5C", "AI", "VDM")):
+            result = parse_sentence(raw)
+            assert result is not None
+            assert (result["talker_id"], result["sentence_id"]) == (talker, sid)
 
     def test_fields_list(self):
         raw = "$GPGLL,4807.038,N,01131.000,E,123519,A,A*7F"

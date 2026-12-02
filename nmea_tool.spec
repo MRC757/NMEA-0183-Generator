@@ -44,12 +44,37 @@ a = Analysis(
         'cv2',
         'test',
         'unittest',
+        # Unused Qt modules (see _UNUSED_QT below)
+        'PySide6.QtQml',
+        'PySide6.QtQuick',
+        'PySide6.QtPdf',
+        'PySide6.QtNetwork',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
     noarchive=False,
 )
+
+# Drop Qt components the app doesn't use: QML/Quick (and the virtual keyboard
+# built on them), PDF, and QtNetwork with the TLS / network-information /
+# TUIO-touch plugins that depend on it. The app uses QtCore, QtGui and
+# QtWidgets only, and does its networking with Python sockets. Saves ~20 MB.
+_UNUSED_QT = (
+    'qt6quick', 'qt6qml', 'qt6pdf', 'qt6network', 'qt6virtualkeyboard',
+    '/qtqml', '/qtquick', '/qtpdf', '/qtnetwork',
+    '/plugins/tls/', '/plugins/networkinformation/', 'qtuiotouchplugin',
+    '/plugins/imageformats/qpdf', 'qtvirtualkeyboardplugin',
+)
+
+
+def _keep(entry):
+    dest = '/' + entry[0].replace(chr(92), '/').lower()   # chr(92) = backslash
+    return not any(pattern in dest for pattern in _UNUSED_QT)
+
+
+a.binaries = [b for b in a.binaries if _keep(b)]
+a.datas = [d for d in a.datas if _keep(d)]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

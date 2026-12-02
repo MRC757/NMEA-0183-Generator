@@ -49,6 +49,7 @@ THEMES: Dict[str, Dict[str, str]] = {
         "ship": "#1b5e20", "trail": "#2e7d32", "target": "#d0312d",
         "outside": "#d9d9d9",
         "ais_a": "#7b1fa2", "ais_b": "#00838f", "ais_static": "#6d4c41",
+        "ais_enc": "#1565c0",
     },
     "dark": {
         "water": "#14202c", "land": "#2b2f35", "coast": "#7d8d9c",
@@ -57,6 +58,7 @@ THEMES: Dict[str, Dict[str, str]] = {
         "ship": "#7cdc84", "trail": "#5fbf69", "target": "#ff6b5e",
         "outside": "#101010",
         "ais_a": "#e1a6ff", "ais_b": "#5fd7e0", "ais_static": "#d7b49e",
+        "ais_enc": "#64b5f6",
     },
 }
 
@@ -549,15 +551,20 @@ class MapView(QGraphicsView):
                 item.setPos(to_scene(c.lat, c.lon))
             moving = c.status == "underway"
             item.setRotation(c.cog if moving else 0.0)
-            color = t["ais_static"] if not moving else (t["ais_b"] if c.ais_class == "B" else t["ais_a"])
+            encrypted = bool(getattr(c, "encrypted", False))
+            if encrypted:
+                color = t["ais_enc"]      # encrypted (USCG EAIS): blue
+            else:
+                color = t["ais_static"] if not moving else (t["ais_b"] if c.ais_class == "B" else t["ais_a"])
             width = 2.5 if c.mmsi == self._ais_selected else 1.5
             item.setPen(_cosmetic(color, width))
             item.setBrush(QBrush(QColor(t["water"])))
-            item.label.setText(c.name or str(c.mmsi))
+            item.label.setText((c.name or str(c.mmsi)) + (" [E]" if encrypted else ""))
             item.label.setBrush(QBrush(QColor(t["wp_text"])))
             item.label.setRotation(-item.rotation())       # keep the name upright
             item.setToolTip(f"{c.name or '(no name)'}\nMMSI {c.mmsi} · Class {c.ais_class}\n"
-                            f"{c.status} · {c.sog:.1f} kn · {c.cog:.1f}°")
+                            f"{c.status} · {c.sog:.1f} kn · {c.cog:.1f}°"
+                            + ("\nEncrypted (USCG EAIS)" if encrypted else ""))
             vec = self._ais_vectors[c.mmsi]
             path = QPainterPath()
             if moving and c.sog > 0 and not item._dragging:

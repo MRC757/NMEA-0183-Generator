@@ -9,6 +9,8 @@ Supported messages
     18  Class B position report (CS)
     24  Class B static data, part A (name) and part B (type, call sign, size)
 
+Encrypted contacts use USCG EAIS message 26 instead (core/eais.py).
+
 Pure Python, no dependencies. Encoding steps:
     fields -> bit string -> 6-bit "armored" ASCII payload -> sentence(s)
 """
@@ -99,10 +101,20 @@ def armor(bits: str) -> Tuple[str, int]:
 
 
 def to_sentences(payload: str, fill: int, channel: str = "A",
-                 seq_id: int | None = None, talker: str = "AIVDM") -> List[str]:
-    """Split an armored payload into !AIVDM sentences (with CRLF)."""
-    parts = [payload[i:i + MAX_PAYLOAD_PER_SENTENCE]
-             for i in range(0, len(payload), MAX_PAYLOAD_PER_SENTENCE)] or [""]
+                 seq_id: int | None = None, talker: str = "AIVDM",
+                 max_payload: int | None = MAX_PAYLOAD_PER_SENTENCE) -> List[str]:
+    """
+    Armored payload -> !AIVDM sentence(s) (with CRLF).
+
+    max_payload: payload characters per sentence (60 keeps each sentence
+    within the NMEA 0183 82-character limit). None = one sentence of any
+    length, never split.
+    """
+    if max_payload is None:
+        parts = [payload]
+    else:
+        parts = [payload[i:i + max_payload]
+                 for i in range(0, len(payload), max_payload)] or [""]
     total = len(parts)
     seq = "" if total == 1 else str((seq_id or 0) % 10)
     out = []
@@ -224,7 +236,7 @@ def msg24b_bits(mmsi: int, ship_type: int = 0, callsign: str = "",
 
 
 def encode(bits: str, channel: str = "A", seq_id: int | None = None) -> List[str]:
-    """Bit string -> list of !AIVDM sentences."""
+    """Bit string -> list of !AIVDM sentences (multi-part when needed)."""
     payload, fill = armor(bits)
     return to_sentences(payload, fill, channel, seq_id)
 

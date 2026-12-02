@@ -84,8 +84,13 @@ def parse_sentence(raw: str) -> Optional[dict]:
     tag = parts[0]
     fields = parts[1:]
 
-    # Extract talker ID and sentence ID from tag
-    if len(tag) >= 5:
+    # Extract talker ID and sentence ID from tag.
+    # Proprietary sentences ($P + manufacturer code + type, e.g. $PGRME)
+    # have no two-letter talker: the talker is "P".
+    if tag.startswith("P") and len(tag) >= 2:
+        talker_id = "P"
+        sentence_id = tag[1:]
+    elif len(tag) >= 5:
         talker_id = tag[:2]
         sentence_id = tag[2:]
     elif len(tag) >= 3:

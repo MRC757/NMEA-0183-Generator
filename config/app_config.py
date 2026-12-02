@@ -76,6 +76,7 @@ class NmeaSentenceConfig:
     custom_template: str = ""     # Raw template string for custom sentences
     use_system_time: bool = True  # Fill time/date fields from the computer clock
     use_ship_sim: bool = False    # Fill position/heading/speed/depth from the Map tab ship
+    use_sat_sim: bool = True      # GSA/GSV: simulated satellites matching GGA's count/HDOP
 
     @property
     def scheduler_key(self) -> str:
@@ -123,6 +124,18 @@ class AisTargetConfig:
     sog: float = 0.0               # knots
     destination: str = ""
     random: bool = False           # created by "Add random contacts"
+    encrypted: bool = False        # send as USCG EAIS (message 26, FID 38/39)
+    key_name: str = ""             # key to use ("" = first enabled key)
+    asset_type: int = 0            # EAIS asset type (IDD Appendix 1; 0 = not specified)
+    op_status: int = 1             # EAIS operational status (1 = ops normal)
+
+
+@dataclass
+class AisKeyConfig:
+    """Pre-shared AES-128 key for USCG EAIS (32 hex characters)."""
+    name: str = "Test Key"
+    key_hex: str = "0123456789ABCDEF0123456789ABCDEF"
+    enabled: bool = True
 
 
 @dataclass
@@ -133,7 +146,12 @@ class AisConfig:
     random_count: int = 10
     random_range_nm: float = 20.0
     mmsi_base: int = 999000001                     # first MMSI for generated contacts
+    random_encrypted_pct: int = 0                  # share of random contacts encrypted
+    # USCG EAIS format for encrypted contacts: "v5.4" = message 26 FID 38/39
+    # (2017), "v5" = message 25 FID 11/12 (2016)
+    eais_format: str = "v5.4"
     targets: List[AisTargetConfig] = field(default_factory=list)
+    keys: List[AisKeyConfig] = field(default_factory=lambda: [AisKeyConfig()])
 
 
 @dataclass
@@ -207,9 +225,13 @@ class AppConfig:
         ais = data.get("ais", {})
         if isinstance(ais, dict):
             targets = ais.get("targets", [])
-            config.ais = _build(AisConfig, {k: v for k, v in ais.items() if k != "targets"})
+            config.ais = _build(AisConfig, {k: v for k, v in ais.items()
+                                            if k not in ("targets", "keys")})
             config.ais.targets = [_build(AisTargetConfig, t) for t in targets
                                   if isinstance(t, dict)]
+            if isinstance(ais.get("keys"), list):
+                config.ais.keys = [_build(AisKeyConfig, k) for k in ais["keys"]
+                                   if isinstance(k, dict)]
 
         return config
 
@@ -223,6 +245,12 @@ class AppState:
     last_config_path: str = ""
     recent_files: List[str] = field(default_factory=list)
     close_to_tray: bool = True    # Window close button hides to tray vs. quits
+    # Last window geometry (0 = not stored yet); kept here so quitting never
+    # needs to write the configuration file just to remember the window
+    window_x: int = 0
+    window_y: int = 0
+    window_width: int = 0
+    window_height: int = 0
 
     @staticmethod
     def load(path: str = STATE_FILE) -> "AppState":
@@ -233,6 +261,10 @@ class AppState:
                 last_config_path=str(data.get("last_config_path", "")),
                 recent_files=[str(p) for p in data.get("recent_files", [])],
                 close_to_tray=bool(data.get("close_to_tray", True)),
+                window_x=int(data.get("window_x", 0) or 0),
+                window_y=int(data.get("window_y", 0) or 0),
+                window_width=int(data.get("window_width", 0) or 0),
+                window_height=int(data.get("window_height", 0) or 0),
             )
         except (OSError, ValueError, AttributeError):
             return AppState()
