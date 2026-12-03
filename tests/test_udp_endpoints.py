@@ -122,14 +122,15 @@ def test_engine_receives_from_endpoint_on_this_pc(app):
     try:
         assert port in engine.bound_udp_ports() and local in engine.bound_udp_ports()
         tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        tx.sendto(b"$PUCG,STEDS,Q,0,1,0,0,0000*28\r\n", ("127.0.0.1", port))
+        # Not a query, so the emulated transponder doesn't reply to it
+        tx.sendto(b"$GPHDT,123.4,T*31\r\n", ("127.0.0.1", port))
         tx.close()
         end = time.time() + 2
         while not received and time.time() < end:
             QApplication.processEvents()
             time.sleep(0.01)
         assert not errors, errors
-        assert received == ["$PUCG,STEDS,Q,0,1,0,0,0000*28"]
+        assert received == ["$GPHDT,123.4,T*31"]
     finally:
         engine.stop()
 
