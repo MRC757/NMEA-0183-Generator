@@ -1,10 +1,10 @@
 """
-Tests for USCG Encrypted AIS (EAIS IDD v5.4): AES-128-ECB, the RFC 1662
-CRC-16, message 26 FID 38/39 layouts, report rates, keys and config.
+Tests for USCG Encrypted AIS in the EAIS IDD v1.0 (2014) Blue Force Tracking
+format: AES-128-ECB, the 8-bit XOR checksum, message 8 FID 56/57 and the
+FID 55 text message (message 8 / 6), report rates, keys and config.
 
-The known-answer tests use published vectors (FIPS-197 for AES, the
-CRC-16/X-25 check value) and a bit-by-bit CRC written independently of
-core.ais_crypto.
+The known-answer tests use the FIPS-197 AES vector and an XOR checksum
+written independently of core.eais.
 """
 
 import json
@@ -18,18 +18,30 @@ from config.app_config import AisConfig, AisKeyConfig, AisTargetConfig, AppConfi
 from core import ais, eais
 from core.ais_crypto import (
     TEST_KEY_HEX, ascii_to_hex, bits_to_bytes, bytes_to_bits, clean_hex,
-    decrypt_bits, eais_crc, encrypt_bits, fcs16, hex_to_ascii, key_error,
-    random_key_hex,
+    decrypt_bits, encrypt_bits, hex_to_ascii, key_error, random_key_hex,
 )
-from core.ais_sim import (
-    AisTraffic, STATUS_MOORED, STATUS_UNDERWAY, eais_interval,
-)
+from core.ais_sim import AisTraffic, STATUS_MOORED, STATUS_UNDERWAY, eais_interval
 
 OTHER_KEY = "2A" * 16
 
 
+def _u(bits, start, width):
+    return int(bits[start:start + width], 2)
+
+
+def _xor_ref(bits):
+    """Independent IDD v1 5.4.4 checksum: bytes, last partial byte right-aligned."""
+    out, i = 0, 0
+    while i + 8 <= len(bits):
+        out ^= int(bits[i:i + 8], 2)
+        i += 8
+    if i < len(bits):
+        out ^= int(bits[i:], 2)                          # right shifted into low bits
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Keys
+# Keys and AES
 # ---------------------------------------------------------------------------
 
 def test_key_helpers():
@@ -44,10 +56,6 @@ def test_key_helpers():
     assert hex_to_ascii(ascii_to_hex("SixteenCharKey!!")) == "SixteenCharKey!!"
     assert key_error(ascii_to_hex("SixteenCharKey!!")) == ""
 
-
-# ---------------------------------------------------------------------------
-# Known answers
-# ---------------------------------------------------------------------------
 
 def test_aes_128_ecb_fips197_vector():
     key = "000102030405060708090A0B0C0D0E0F"
@@ -65,92 +73,89 @@ def test_ecb_has_no_iv_and_needs_whole_blocks():
         encrypt_bits("1" * 100, TEST_KEY_HEX)
 
 
-def _crc_bitwise(data: bytes) -> int:
-    """CRC-16/X-25 the slow way: reflected poly 0x1021, seed/xorout 0xFFFF."""
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
-    return crc ^ 0xFFFF
-
-
-def test_crc_rfc1662():
-    assert fcs16(b"123456789") == 0x906E                  # published check value
+def test_xor8_matches_idd_rule():
+    assert eais.xor8("1" * 8 + "101") == _xor_ref("1" * 8 + "101") == 0xFF ^ 0b101
     rng = random.Random(3)
-    for _ in range(20):
-        data = bytes(rng.randrange(256) for _ in range(18))
-        assert fcs16(data) == _crc_bitwise(data)
-        c = _crc_bitwise(data)
-        assert eais_crc(bytes_to_bits(data)) == ((c & 0xFF) << 8) | (c >> 8)   # bytes swapped
+    for n in (141, 176, 432, 67):
+        b = "".join(rng.choice("01") for _ in range(n))
+        assert eais.xor8(b) == _xor_ref(b)
 
 
 # ---------------------------------------------------------------------------
 # Message layouts
 # ---------------------------------------------------------------------------
 
-def _u(bits, start, width):
-    return int(bits[start:start + width], 2)
-
-
-def test_sitrep_layout_and_round_trip():
-    bits = eais.sitrep_bits(366123456, TEST_KEY_HEX, lat=37.25, lon=-76.5, sog=12.3,
-                            cog=271.4, minute=42, second=37, op_status=2)
-    assert len(bits) == eais.MESSAGE_BITS == 224
-    assert _u(bits, 0, 6) == 26 and _u(bits, 6, 2) == 0 and _u(bits, 8, 30) == 366123456
-    assert bits[38] == "0" and bits[39] == "1"            # broadcast, structured
-    assert _u(bits, 40, 10) == 366 and _u(bits, 50, 6) == 38
-    assert int(bits[184:200], 2) == eais_crc(bits[40:184])   # CRC over DAC..ciphertext
-    assert bits[200:224] == "0" * 24                      # spare + SOTDMA state
-
-    # Decrypting by hand gives the plaintext fields at the IDD positions
-    p = decrypt_bits(bits[56:184], TEST_KEY_HEX)
-    assert p == eais.sitrep_payload(37.25, -76.5, 12.3, 271.4, 42, 37, 2)
-    assert _u(p, 0, 3) == 0 and _u(p, 3, 6) == 42 and _u(p, 9, 3) == 3   # 37 s -> "30 s"
-    assert p[12] == "0" and _u(p, 68, 12) == 0                         # vessel, altitude 0
-    assert _u(p, 80, 12) == 2714 and _u(p, 92, 10) == 123 and _u(p, 102, 4) == 2
-    assert p[106:] == "0" * 22
-
+def test_fid56_position_layout_and_round_trip():
+    bits = eais.position_bits(366000056, TEST_KEY_HEX, 37.25, -76.5, 12.3, 271.4,
+                              heading=270, nav_status=0, rot=0.0, second=37)
+    assert len(bits) == eais.POSITION_BITS == 312        # 56 clear + 256 encrypted
+    assert _u(bits, 0, 6) == 8 and _u(bits, 8, 30) == 366000056 and bits[38:40] == "00"
+    assert _u(bits, 40, 10) == 366 and _u(bits, 50, 6) == 56
+    p = decrypt_bits(bits[56:], TEST_KEY_HEX)
+    # fields are message 1 without message ID and repeat indicator
+    msg1 = ais.msg1_bits(366000056, 37.25, -76.5, 12.3, 271.4, 270, 0, 0.0, 37)
+    assert p[:160] == msg1[8:]
+    assert _u(p, 160, 8) == _xor_ref(bits[40:56] + p[:160])
+    assert p[168:] == "0" * 88                           # stuffed bits
     d = eais.decode_bits(bits, [OTHER_KEY, TEST_KEY_HEX])
-    assert d["mmsi"] == 366123456 and d["fid"] == 38 and d["crc_ok"]
-    assert d["key_hex"] == TEST_KEY_HEX
-    assert d["lat"] == pytest.approx(37.25) and d["lon"] == pytest.approx(-76.5)
-    assert d["sog"] == pytest.approx(12.3) and d["cog"] == pytest.approx(271.4)
-    assert (d["minute"], d["second"], d["op_status"]) == (42, 30, 2)
-
-
-def test_static_layout_and_round_trip():
-    bits = eais.static_bits(366000777, TEST_KEY_HEX, "Cutter Long Name Here", 20)
-    assert len(bits) == 224 and _u(bits, 50, 6) == 39
-    p = decrypt_bits(bits[56:184], TEST_KEY_HEX)
-    assert _u(p, 93, 10) == 20 and p[103] == "1" and p[104:] == "0" * 24
-    d = eais.decode_bits(bits, [TEST_KEY_HEX])
-    assert d["name"] == "CUTTER LONG NAM"                 # 15 characters
-    assert d["asset_type"] == 20 and d["crc_ok"]
-
-
-def test_not_available_values():
-    p = eais.sitrep_payload(37.0, -76.0, None, None)
-    assert _u(p, 3, 6) == 60 and _u(p, 9, 3) == 6          # minute / seconds unknown
-    assert _u(p, 80, 12) == 3600 and _u(p, 92, 10) == 1002
-
-
-def test_wrong_key_not_decoded_and_tamper_breaks_crc():
-    bits = eais.sitrep_bits(366000001, TEST_KEY_HEX, 37.0, -76.0, 5.0, 90.0, 1, 2)
+    assert d["fid"] == 56 and d["mmsi"] == d["user_id"] == 366000056
+    assert d["lat"] == pytest.approx(37.25, abs=1e-5) and d["lon"] == pytest.approx(-76.5, abs=1e-5)
+    assert (d["sog"], d["cog"], d["heading"], d["second"], d["nav_status"]) == \
+        (12.3, 271.4, 270, 37, 0)
     assert eais.decode_bits(bits, [OTHER_KEY]) is None
-    flipped = bits[:100] + ("1" if bits[100] == "0" else "0") + bits[101:]
-    d = eais.decode_bits(flipped, [TEST_KEY_HEX])
-    assert d is None or not d["crc_ok"]
 
 
-def test_one_standard_sentence():
-    bits = eais.sitrep_bits(366000001, TEST_KEY_HEX, 37.0, -76.0, 5.0, 90.0, 1, 2)
-    lines = ais.encode(bits, "B")
-    assert len(lines) == 1 and lines[0].startswith("!AIVDM,1,1,,B,")
-    assert len(lines[0]) <= 82 + 2
-    f = lines[0].split(",")
-    assert len(f[5]) == 38 and f[6].startswith("4")       # 224 bits -> 38 chars, 4 fill bits
-    assert eais.decode_sentence(lines[0], [TEST_KEY_HEX])["fid"] == 38
+def test_fid57_static_layout_and_round_trip():
+    bits = eais.static_bits(366000057, TEST_KEY_HEX, "CGC STATIC TEST", "NCGS",
+                            ship_type=55, dims=(30, 20, 5, 5), draught=4.2,
+                            destination="NORFOLK", imo=9074729)
+    assert len(bits) == eais.STATIC_BITS == 568          # 56 clear + 512 encrypted
+    assert _u(bits, 0, 6) == 8 and _u(bits, 50, 6) == 57
+    p = decrypt_bits(bits[56:], TEST_KEY_HEX)
+    msg5 = ais.msg5_bits(366000057, "CGC STATIC TEST", "NCGS", 55, 30, 20, 5, 5,
+                         imo=9074729, draught=4.2, destination="NORFOLK")
+    assert p[:416] == msg5[8:]
+    assert _u(p, 416, 8) == _xor_ref(bits[40:56] + p[:416]) and p[424:] == "0" * 88
+    d = eais.decode_bits(bits, [TEST_KEY_HEX])
+    assert (d["name"], d["callsign"], d["ship_type"], d["destination"]) == \
+        ("CGC STATIC TEST", "NCGS", 55, "NORFOLK")
+    assert d["imo"] == 9074729
+
+
+def test_static_is_two_standard_sentences():
+    bits = eais.static_bits(1, TEST_KEY_HEX, "X")
+    lines = ais.encode(bits, "A", 3)
+    assert len(lines) == 2 and all(len(l.strip()) <= 82 for l in lines)
+    assert eais.decode_sentences(lines, [TEST_KEY_HEX])[0]["fid"] == 57
+
+
+@pytest.mark.parametrize("n, enc", [(0, 128), (11, 128), (12, 256), (137, 896)])
+def test_fid55_text_broadcast(n, enc):
+    text = ("ABC 123 " * 20)[:n]
+    bits = eais.text_bits(366000055, TEST_KEY_HEX, text)
+    assert len(bits) == 56 + enc and _u(bits, 0, 6) == 8 and _u(bits, 50, 6) == 55
+    p = decrypt_bits(bits[56:], TEST_KEY_HEX)
+    assert _u(p, 0, 30) == 366000055 and p[30] == "0" and _u(p, 31, 11) == 0  # reserved
+    assert _u(p, 42, 8) == n
+    k = 50 + 6 * n                                       # 66 + 6n bits incl. DAC/FID
+    assert _u(p, k, 8) == _xor_ref(bits[40:56] + p[:k])
+    d = eais.decode_bits(bits, [TEST_KEY_HEX])
+    assert d["text"] == text and d["fid"] == 55 and d["dest_mmsi"] is None
+
+
+def test_fid55_text_addressed_message6_and_limit():
+    bits = eais.text_bits(366000055, TEST_KEY_HEX, "y" * 200, dest_mmsi=366999002)
+    assert _u(bits, 0, 6) == 6 and _u(bits, 40, 30) == 366999002
+    assert _u(bits, 72, 10) == 366 and _u(bits, 82, 6) == 55
+    assert len(bits) == 88 + 896                         # cut to 137 characters
+    d = eais.decode_bits(bits, [TEST_KEY_HEX])
+    assert d["text"] == "Y" * 137 and d["dest_mmsi"] == 366999002 and d["msg_type"] == 6
+    assert eais.clean_text("a" * 200) == "A" * 137
+
+
+def test_other_messages_are_not_decoded():
+    assert eais.decode_bits(ais.msg1_bits(1, 0, 0, 0, 0, 0), [TEST_KEY_HEX]) is None
+    assert eais.decode_bits(ais.msg5_bits(1, "X"), [TEST_KEY_HEX]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -179,23 +184,29 @@ def _type(line):
 def test_encrypted_contact_sends_only_eais():
     secret = AisTargetConfig(mmsi=555000001, name="GHOST RIDER", lat=37.0, lon=-76.3,
                              status=STATUS_UNDERWAY, cog=135, sog=16, encrypted=True,
-                             asset_type=60, op_status=2)
+                             callsign="NCG1", destination="NORFOLK", imo=9074729)
     plain = AisTargetConfig(mmsi=999000001, name="PLAIN", lat=37.1, lon=-76.2,
-                            status=STATUS_UNDERWAY, cog=0, sog=10)
+                            status=STATUS_UNDERWAY, cog=0, sog=10, imo=9123456)
     _cfg, traffic = _traffic([secret, plain])
-    lines = [l for l in _collect(traffic) if l.split(",")[2] == "1"]   # first parts
-    eais_msgs = [eais.decode_sentence(l, [TEST_KEY_HEX]) for l in lines if _type(l) == 26]
-    assert {d["fid"] for d in eais_msgs} == {38, 39}
-    assert all(d["mmsi"] == 555000001 and d["crc_ok"] for d in eais_msgs)
-    sitrep = next(d for d in eais_msgs if d["fid"] == 38)
-    assert sitrep["sog"] == pytest.approx(16) and sitrep["cog"] == pytest.approx(135)
-    assert (sitrep["minute"], sitrep["second"], sitrep["op_status"]) == (7, 20, 2)
-    static = next(d for d in eais_msgs if d["fid"] == 39)
-    assert static["name"] == "GHOST RIDER" and static["asset_type"] == 60
-    plain_types = {_type(l) for l in lines if _type(l) != 26}
+    lines = _collect(traffic)
+    assert all(l.startswith("!AIVDM") and len(l) <= 82 for l in lines)
+    decoded = eais.decode_sentences(lines, [TEST_KEY_HEX])
+    assert {d["fid"] for d in decoded} == {56, 57}
+    assert all(d["mmsi"] == 555000001 and d["msg_type"] == 8 for d in decoded)
+    pos = next(d for d in decoded if d["fid"] == 56)
+    assert pos["sog"] == pytest.approx(16) and pos["cog"] == pytest.approx(135)
+    assert pos["heading"] == 135 and pos["second"] == 25
+    st = next(d for d in decoded if d["fid"] == 57)
+    assert (st["name"], st["callsign"], st["destination"]) == ("GHOST RIDER", "NCG1", "NORFOLK")
+    assert st["imo"] == 9074729
+    plain5 = [l for l in lines if l.split(",")[1] == "2" and l.split(",")[2] == "1"
+              and _type(l) == 5]
+    assert _u(eais.dearmor(plain5[0].split(",")[5]), 40, 30) == 9123456   # plain msg 5
+    first_parts = [l for l in lines if l.split(",")[2] == "1"]
+    plain_types = {_type(l) for l in first_parts if _type(l) != 8}
     assert plain_types == {1, 5}                          # only the plain contact
     assert all(_u(eais.dearmor(l.split(",")[5]), 8, 30) == 999000001
-               for l in lines if _type(l) != 26)
+               for l in first_parts if _type(l) != 8)
     assert traffic.encryption_problem == ""
 
 
@@ -205,10 +216,9 @@ def test_class_b_encrypted_uses_named_key():
                         status=STATUS_UNDERWAY, sog=8, cog=10, encrypted=True, key_name="Fleet")
     _cfg, traffic = _traffic([t], keys)
     lines = _collect(traffic)
-    assert lines and all(_type(l) == 26 for l in lines)
-    for l in lines:
-        assert eais.decode_sentence(l, [TEST_KEY_HEX]) is None
-        assert eais.decode_sentence(l, [OTHER_KEY]) is not None
+    assert lines and all(_type(l) == 8 for l in lines if l.split(",")[2] == "1")
+    assert eais.decode_sentences(lines, [TEST_KEY_HEX]) == []
+    assert {d["fid"] for d in eais.decode_sentences(lines, [OTHER_KEY])} == {56, 57}
 
 
 def test_eais_rates():
@@ -218,16 +228,16 @@ def test_eais_rates():
     moored = AisTargetConfig(mmsi=555000005, status=STATUS_MOORED, encrypted=True)
     fast = AisTargetConfig(mmsi=555000006, status=STATUS_UNDERWAY, sog=12, encrypted=True)
     _cfg, traffic = _traffic([moored, fast])
-    times = {38: {555000005: [], 555000006: []}}
+    times = {555000005: [], 555000006: []}
     for tenth in range(0, 6000):                          # 10 minutes
         now = tenth / 10
         for l in traffic.due_sentences(now, 0, minute=0):
             d = eais.decode_sentence(l, [TEST_KEY_HEX])
-            if d["fid"] == 38:
-                times[38][d["mmsi"]].append(now)
+            if d and d["fid"] == 56:
+                times[d["mmsi"]].append(now)
     gaps = lambda ts: [round(b - a, 1) for a, b in zip(ts, ts[1:])]
-    assert set(gaps(times[38][555000006])) == {15.0}
-    slow = gaps(times[38][555000005])
+    assert set(gaps(times[555000006])) == {15.0}
+    slow = gaps(times[555000005])
     assert slow[0] == 15.0 and slow[-1] == 30.0           # 15 s, then 30 s after 3 min
 
 
@@ -236,9 +246,9 @@ def test_static_every_six_minutes():
     _cfg, traffic = _traffic([t])
     statics = []
     for tenth in range(0, 7300):
-        for l in traffic.due_sentences(tenth / 10, 0, minute=0):
-            if eais.decode_sentence(l, [TEST_KEY_HEX])["fid"] == 39:
-                statics.append(tenth / 10)
+        lines = traffic.due_sentences(tenth / 10, 0, minute=0)
+        if any(d["fid"] == 57 for d in eais.decode_sentences(lines, [TEST_KEY_HEX])):
+            statics.append(tenth / 10)
     assert len(statics) == 3 and round(statics[1] - statics[0], 1) == 360.0
 
 
@@ -267,6 +277,31 @@ def test_random_encrypted_share(pct, expect):
     assert sum(t.encrypted for t in cfg.targets) == expect
 
 
+def test_text_from_contact_broadcast_and_addressed():
+    t = AisTargetConfig(mmsi=366000003, name="CG25231", encrypted=True)
+    _cfg, traffic = _traffic([t])
+    msg = "UNIT CG25231 ON SCENE, COMMENCING SEARCH PATTERN ALPHA. REPORT ALL CONTACTS."
+    lines, problem = traffic.text_sentences(366000003, msg)
+    assert problem == "" and all(len(l.strip()) <= 82 for l in lines)
+    d = eais.decode_sentences(lines, [TEST_KEY_HEX])
+    assert len(d) == 1 and d[0]["text"] == msg and d[0]["msg_type"] == 8
+    lines, problem = traffic.text_sentences(366000003, "HI", dest_mmsi=366999002)
+    d = eais.decode_sentences(lines, [TEST_KEY_HEX])[0]
+    assert d["msg_type"] == 6 and d["dest_mmsi"] == 366999002 and d["text"] == "HI"
+
+
+def test_text_problems():
+    plain = AisTargetConfig(mmsi=111, encrypted=False)
+    enc = AisTargetConfig(mmsi=222, encrypted=True)
+    _cfg, traffic = _traffic([plain, enc])
+    assert traffic.text_sentences(111, "HI")[1]                  # not encrypted
+    assert traffic.text_sentences(999, "HI")[1]                  # unknown
+    assert traffic.text_sentences(222, "   ")[1]                 # empty
+    _cfg, nokey = _traffic([enc], keys=[])
+    lines, problem = nokey.text_sentences(222, "HI")
+    assert lines == [] and "key" in problem
+
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -276,90 +311,26 @@ def test_config_defaults_and_round_trip():
     assert [(k.name, k.key_hex, k.enabled) for k in cfg.ais.keys] == \
         [("Test Key", TEST_KEY_HEX, True)]
     cfg.ais.targets.append(AisTargetConfig(mmsi=1, encrypted=True, key_name="Test Key",
-                                           asset_type=108, op_status=4))
+                                           imo=9074729))
     cfg.ais.random_encrypted_pct = 25
     back = AppConfig._from_dict(json.loads(json.dumps(cfg._to_dict())))
     t = back.ais.targets[0]
-    assert t.encrypted and t.key_name == "Test Key" and (t.asset_type, t.op_status) == (108, 4)
+    assert t.encrypted and t.key_name == "Test Key" and t.imo == 9074729
     assert back.ais.random_encrypted_pct == 25 and back.ais.keys[0].key_hex == TEST_KEY_HEX
 
 
-def test_old_config_with_cbc_settings_still_loads():
+def test_old_configs_still_load():
+    """Settings from earlier versions (CBC framing, EAIS format, asset type and
+    op status) are ignored."""
     old = AppConfig._from_dict({"ais": {
         "encrypted_framing": "single",
+        "eais_format": "v5.4",
         "keys": [{"name": "Big", "key_hex": "00" * 32, "cipher": "AES-256-CBC",
                   "enabled": True, "key_id": "02"}],
-        "targets": [{"mmsi": 5, "encrypted": True}],
+        "targets": [{"mmsi": 5, "encrypted": True, "asset_type": 58, "op_status": 2}],
     }})
     assert old.ais.keys[0].name == "Big" and key_error(old.ais.keys[0].key_hex)
     t = old.ais.targets[0]
-    assert t.encrypted and t.asset_type == 0 and t.op_status == 1
+    assert t.mmsi == 5 and t.encrypted and t.imo == 0
+    assert not hasattr(t, "asset_type") and not hasattr(old.ais, "eais_format")
     assert not hasattr(old.ais, "encrypted_framing")
-
-
-# ---------------------------------------------------------------------------
-# EAIS IDD v5 (2016): message 25 FID 11 / 12, message 8 FID 10
-# ---------------------------------------------------------------------------
-
-def test_v5_sitrep_fid11_layout_and_round_trip():
-    bits = eais.sitrep_v5_bits(366123456, TEST_KEY_HEX, 37.25, -76.5, 12.3, 271.4,
-                               minute=42, second=37, op_status=2)
-    assert len(bits) == eais.MSG25_BITS == 168                 # 1 slot
-    assert _u(bits, 0, 6) == 25 and _u(bits, 8, 30) == 366123456
-    assert bits[38:40] == "00"                                 # broadcast, unstructured
-    p = decrypt_bits(bits[40:], TEST_KEY_HEX)                  # FID .. CRC all encrypted
-    assert _u(p, 0, 6) == 11 and _u(p, 6, 3) == 0
-    assert _u(p, 9, 6) == 42 and _u(p, 15, 3) == 3 and p[18] == "0"
-    assert _u(p, 86, 12) == 2714 and _u(p, 98, 10) == 123 and _u(p, 108, 4) == 2
-    assert _u(p, 112, 16) == eais_crc(p[:112])                 # CRC on plaintext FID..status
-    d = eais.decode_bits(bits, [OTHER_KEY, TEST_KEY_HEX])
-    assert d["format"] == "v5" and d["fid"] == 11 and d["mmsi"] == 366123456
-    assert d["lat"] == pytest.approx(37.25) and d["lon"] == pytest.approx(-76.5)
-    assert (d["minute"], d["second"], d["op_status"]) == (42, 30, 2)
-    assert eais.decode_bits(bits, [OTHER_KEY]) is None
-
-
-def test_v5_static_fid12_layout_and_round_trip():
-    bits = eais.static_v5_bits(366000777, TEST_KEY_HEX, "CGC EXAMPLE", 20)
-    assert len(bits) == 168
-    p = decrypt_bits(bits[40:], TEST_KEY_HEX)
-    assert _u(p, 0, 6) == 12 and _u(p, 99, 10) == 20 and p[109] == "1"
-    assert p[110:112] == "00" and _u(p, 112, 16) == eais_crc(p[:112])
-    d = eais.decode_bits(bits, [TEST_KEY_HEX])
-    assert d["fid"] == 12 and d["name"] == "CGC EXAMPLE" and d["asset_type"] == 20
-    line = ais.encode(bits)[0]
-    assert line.startswith("!AIVDM,1,1,,A,") and len(line.split(",")[5]) == 28
-    assert line.split(",")[6].startswith("0")
-
-
-def test_fid10_unencrypted_ack():
-    bits = eais.ack_bits(366000001, 366000002, 366, 17, 513, 13, 45, 9)
-    assert len(bits) == eais.ACK_BITS == 132
-    assert _u(bits, 0, 6) == 8 and _u(bits, 40, 10) == 366 and _u(bits, 50, 6) == 10
-    d = eais.decode_bits(bits, [])
-    assert (d["mmsi"], d["orig_mmsi"], d["orig_dac"], d["orig_fi"], d["orig_mlid"]) == \
-        (366000001, 366000002, 366, 17, 513)
-    assert (d["hour"], d["minute"], d["second"]) == (13, 45, 9)
-    na = eais.decode_bits(eais.ack_bits(1, 2, 0, 9, 0), [])
-    assert (na["hour"], na["minute"], na["second"]) == (24, 60, 60)
-
-
-def test_traffic_v5_format_sends_fid11_and_fid12():
-    t = AisTargetConfig(mmsi=555000011, name="OLD FORMAT", lat=37.0, lon=-76.3,
-                        status=STATUS_UNDERWAY, cog=90, sog=10, encrypted=True, asset_type=60)
-    _cfg, traffic = _traffic([t], eais_format="v5")
-    lines = _collect(traffic)
-    decoded = [eais.decode_sentence(l, [TEST_KEY_HEX]) for l in lines]
-    assert all(d and d["msg_type"] == 25 for d in decoded)
-    assert {d["fid"] for d in decoded} == {11, 12}
-    assert next(d for d in decoded if d["fid"] == 12)["name"] == "OLD FORMAT"
-
-
-def test_eais_format_saved_and_defaults():
-    assert AisConfig().eais_format == "v5.4"
-    cfg = AppConfig()
-    cfg.ais.eais_format = "v5"
-    back = AppConfig._from_dict(json.loads(json.dumps(cfg._to_dict())))
-    assert back.ais.eais_format == "v5"
-    _cfg, traffic = _traffic([], eais_format="bogus")
-    assert traffic.eais_format == "v5.4"

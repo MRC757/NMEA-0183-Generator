@@ -23,7 +23,6 @@ simulate AIS traffic, and receive and monitor incoming NMEA.
 </p>
 <p><b>Contents:</b>
 <a href="#conn">1&nbsp;Connections</a> ·
-<a href="#ecdis">ECDIS on this PC</a> ·
 <a href="#sent">2&nbsp;Sentences</a> ·
 <a href="#route">3&nbsp;Routing</a> ·
 <a href="#fields">4&nbsp;Fields</a> ·
@@ -68,18 +67,9 @@ Changes</b>, which restarts the engine and opens the connections. An invalid
 <b>Host / IP</b> (e.g. <tt>192.168..61</tt>) turns red, and Apply Changes won't
 apply until it's fixed.</p>
 
-<h3><a name="ecdis"></a>Sending to an ECDIS on this PC</h3>
-<ol>
-  <li>In the ECDIS, set an NMEA input to <b>UDP</b> on a port (e.g. <tt>10110</tt>),
-      listening on <tt>127.0.0.1</tt> or all addresses, and start it. Use a second
-      port (e.g. <tt>10111</tt>) if it takes AIS separately.</li>
-  <li>Click <b>🖥 Same-PC ECDIS…</b> on the Connections tab and enter the port(s).
-      Each shows <b>✓ ECDIS appears to be listening</b> once the ECDIS has it open.</li>
-  <li>Click <b>Set up</b>. This creates send-only endpoints to <tt>127.0.0.1</tt>,
-      routes all sentences to the NMEA port and AIS to the AIS port, and applies.</li>
-</ol>
-<p>For endpoints on this PC, <b>Receive</b> stays off unless you set a Listen Port
-different from the Remote Port, so this program never takes the ECDIS's port.</p>
+<p><b>ECDIS on this PC:</b> with the Windows Loopback Adapter, add a UDP endpoint to
+the ECDIS's address and input port like any network device. If it sends back on a
+different port, tick <b>Receive</b> and set that port as the <b>Listen Port</b>.</p>
 
 <hr/>
 
@@ -156,15 +146,22 @@ preview updates at the bottom of the panel.
   <li>Tick <b>Send AIS (!AIVDM)</b> and the output(s) to transmit. Contacts report at
       realistic ITU-R M.1371 rates and move with Start / Pause / Reset.</li>
   <li><b>Encrypted contacts (USCG EAIS):</b> tick <b>Encrypted</b> in the contact
-      dialog (or set <b>Encrypted %</b> for random traffic) and pick its asset type and
-      operational status. The contact is then sent <i>only</i> as USCG Encrypted AIS
-      (DAC 366, AES-128-ECB, CRC-16): a situation report every 15 s (30 s when slower
-      than 3 kn for 3 minutes) and static data every 6 minutes. <b>EAIS format</b> on
-      the AIS tab picks <i>v5.4 (2017)</i>, message 26 with FID 38/39, or
-      <i>v5 (2016)</i>, message 25 with FID 11/12; use the one your ECDIS
-      implements. Encrypted contacts are shown in blue with <b>[E]</b>. Manage keys with
+      dialog (or set <b>Encrypted %</b> for random traffic). The contact is then sent
+      <i>only</i> as USCG Encrypted AIS, Blue Force Tracking (EAIS IDD v1.0, DAC 366,
+      AES-128): an AIS message 8 FID 56 position report every 15 s (30 s when slower
+      than 3 kn for 3 minutes) and FID 57 static data every 6 minutes (and at once when
+      you press OK on the contact). Set the ECDIS's STEDS message selection to 6/8.
+      Encrypted contacts are shown in blue with <b>[E]</b>. Manage keys with
       <b>🔑 Keys…</b> (32 hex characters); enter the same key on the ECDIS. Use test
       or training keys only, never operational keys.</li>
+  <li><b>Encrypted text:</b> <b>✉ Text…</b> on the AIS tab sends an encrypted text
+      message (FID 55, up to 137 characters) from an encrypted contact, broadcast
+      (message 8) or to an MMSI (message 6).</li>
+  <li><b>Transponder replies:</b> the generator answers the ECDIS's queries
+      (<tt>$--AIQ,ACA/SSD/VSD</tt>, <tt>$PUCG,STEDS,Q</tt>) like a configured EAIS
+      transponder, through the connection they came from (tick <b>Send</b> and
+      <b>Receive</b> on it). Set the own-ship and STEDS values with
+      <b>📡 Transponder…</b> on the AIS tab.</li>
 </ul>
 
 <hr/>
@@ -224,7 +221,7 @@ Click <b>💾 Save Log</b> to write the current log to a text file.
   <li>Start the engine — the Monitor shows each sentence as TX on
       <tt>UDP:127.0.0.1:10120</tt> and RX on <tt>UDP:127.0.0.1:10121</tt>.</li>
 </ol>
-<p>Use ports that no other program (such as an ECDIS) is using.</p>
+<p>Use ports that no other program is using.</p>
 
 </body>
 </html>

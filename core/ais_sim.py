@@ -4,8 +4,8 @@ Simulated AIS traffic: contacts that are moored, at anchor, or under way on
 a constant course and speed, plus randomly generated traffic around the
 own ship. Produces !AIVDM sentences on realistic ITU-R M.1371 schedules.
 Encrypted contacts send only USCG EAIS messages, as a transponder in
-Restricted mode would: v5.4 message 26 FID 38/39, or v5 (2016) message 25
-FID 11/12, per AisConfig.eais_format.
+Restricted mode would: EAIS IDD v1.0 (2014) message 8 FID 56 position and
+FID 57 static data reports.
 
 Runs on the Qt main thread (stepped with the ship simulator's clock and
 polled by the engine's AIS timer), so it needs no locking. Pure Python.
@@ -65,8 +65,8 @@ def report_interval(ais_class: str, status: str, sog: float) -> float:
 
 
 def eais_interval(sog: float, slow_for_s: float) -> float:
-    """EAIS SITREP interval (IDD v5.4 2.25.2): 30 s once SOG has been below
-    3 kn for more than 3 minutes, else 15 s."""
+    """EAIS FID 56 position report interval (IDD v1.0 4.3.3.1): 30 s once SOG
+    has been below 3 kn for more than 3 minutes, else 15 s."""
     return EAIS_SLOW_S if sog < 3.0 and slow_for_s > EAIS_SLOW_AFTER_S else EAIS_FAST_S
 
 
@@ -351,11 +351,6 @@ class AisTraffic:
             self._seq = (self._seq + 1) % 10
         return out
 
-    @property
-    def eais_format(self) -> str:
-        fmt = getattr(self.settings, "eais_format", eais.FORMAT_V54)
-        return fmt if fmt in eais.FORMATS else eais.FORMAT_V54
-
     def _eais_key(self, t: AisTargetConfig) -> Optional[str]:
         """Key hex for an encrypted contact, or None (and record why)."""
         if not HAS_CRYPTO:
@@ -379,9 +374,10 @@ class AisTraffic:
             key = self._eais_key(t)
             if key is None:
                 return []
-            return self._sentences(eais.position_bits(self.eais_format, t.mmsi, key, c.lat,
-                                                      c.lon, sog, t.cog, minute, second,
-                                                      t.op_status))
+            return self._sentences(eais.position_bits(
+                t.mmsi, key, c.lat, c.lon, sog, t.cog, heading=t.cog,
+                nav_status=NAV_STATUS.get(t.status, ais.NAV_NOT_DEFINED),
+                rot=0.0 if t.status == STATUS_UNDERWAY else None, second=second))
         if t.ais_class == "B":
             bits = ais.msg18_bits(t.mmsi, c.lat, c.lon, sog, t.cog, t.cog, second=second)
         else:
@@ -391,21 +387,42 @@ class AisTraffic:
                                  rot=rot, second=second)
         return self._sentences(bits)
 
+    def text_sentences(self, from_mmsi: int, text: str,
+                       dest_mmsi: Optional[int] = None) -> Tuple[List[str], str]:
+        """
+        FID 55 encrypted text message from an encrypted contact: message 8
+        (broadcast) or message 6 (to dest_mmsi). Returns (sentences, problem);
+        problem is '' when it was built.
+        """
+        t = next((t for t in self.settings.targets if t.mmsi == from_mmsi), None)
+        if t is None or not t.encrypted:
+            return [], "Choose an encrypted contact to send from."
+        if not eais.clean_text(text).strip():
+            return [], "Type a message to send."
+        key = self._eais_key(t)
+        if key is None:
+            return [], self.encryption_problem
+        bits = eais.text_bits(t.mmsi, key, text, dest_mmsi)
+        return self._sentences(bits), ""
+
     def static_sentences(self, c: AisContact) -> List[str]:
         t = c.cfg
         if t.encrypted:
             key = self._eais_key(t)
             if key is None:
                 return []
-            return self._sentences(eais.static_data_bits(self.eais_format, t.mmsi, key,
-                                                         t.name, t.asset_type))
+            return self._sentences(eais.static_bits(
+                t.mmsi, key, t.name, callsign=t.callsign, imo=t.imo,
+                ship_type=t.ship_type, dims=ais.dimensions(t.length_m, t.beam_m),
+                draught=max(1.0, round(t.length_m / 20.0, 1)),
+                destination=t.destination))
         dims = ais.dimensions(t.length_m, t.beam_m)
         if t.ais_class == "B":
             return (self._sentences(ais.msg24a_bits(t.mmsi, t.name))
                     + self._sentences(ais.msg24b_bits(t.mmsi, t.ship_type, t.callsign, *dims)))
         draught = max(1.0, round(t.length_m / 20.0, 1))
         return self._sentences(ais.msg5_bits(t.mmsi, t.name, t.callsign, t.ship_type,
-                                             *dims, draught=draught,
+                                             *dims, imo=t.imo, draught=draught,
                                              destination=t.destination))
 
     def _interval(self, c: AisContact, now: float, running: bool) -> float:

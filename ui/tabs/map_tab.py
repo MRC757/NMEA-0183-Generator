@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 
 from config.app_config import AppConfig
 from core.ais_sim import STATUS_UNDERWAY
-from core import eais
 from core.ais_crypto import HAS_CRYPTO, key_error
 from core.udp_manager import UdpManager
 from core.map_data import load_map, default_map_path
@@ -586,26 +585,22 @@ class MapTab(QWidget):
         keys_btn.setToolTip("AES-128 keys for encrypted (USCG EAIS) contacts")
         keys_btn.clicked.connect(self._ais_edit_keys)
         keys_row.addWidget(keys_btn)
+        text_btn = QPushButton("✉ Text…")
+        text_btn.setToolTip("Send a USCG EAIS encrypted text message (FID 55) from an\n"
+                            "encrypted contact, broadcast or to an MMSI")
+        text_btn.clicked.connect(self._ais_send_text)
+        keys_row.addWidget(text_btn)
+        tp_btn = QPushButton("📡 Transponder…")
+        tp_btn.setToolTip("What the generator answers when the ECDIS queries it as its\n"
+                          "EAIS transponder (ACA, SSD, VSD, $PUCG,STEDS)")
+        tp_btn.clicked.connect(self._ais_edit_transponder)
+        keys_row.addWidget(tp_btn)
+        self._ais_text_dlg = None
         self._ais_enc_status = QLabel("")
         self._ais_enc_status.setWordWrap(True)
-        keys_row.addWidget(self._ais_enc_status, 1)
+        keys_row.addStretch()
         cl.addLayout(keys_row)
-        fmt_row = QHBoxLayout()
-        fmt_row.addWidget(QLabel("EAIS format:"))
-        self._ais_format = QComboBox()
-        self._ais_format.addItem("v5.4 (2017) - msg 26, FID 38/39", eais.FORMAT_V54)
-        self._ais_format.addItem("v5 (2016) - msg 25, FID 11/12", eais.FORMAT_V5)
-        self._ais_format.setToolTip(
-            "USCG Encrypted AIS format for encrypted contacts; pick the one the\n"
-            "ECDIS implements. Both use AES-128-ECB and a CRC-16.\n"
-            "- v5.4 (8 May 2017): AIS message 26 (2 slots), FID 38 situation report,\n"
-            "  FID 39 static data; DAC/FID in clear, CRC over the ciphertext.\n"
-            "- v5 (25 Jul 2016): AIS message 25 (1 slot), FID 11 situation report,\n"
-            "  FID 12 static data; FID and CRC inside the encrypted block.")
-        self._ais_format.setCurrentIndex(max(0, self._ais_format.findData(self._ais.eais_format)))
-        self._ais_format.currentIndexChanged.connect(self._on_eais_format_changed)
-        fmt_row.addWidget(self._ais_format, 1)
-        cl.addLayout(fmt_row)
+        cl.addWidget(self._ais_enc_status)
         lay.addWidget(contacts, 1)
 
         rnd = QGroupBox("Random traffic")
@@ -740,6 +735,8 @@ class MapTab(QWidget):
             self._view.set_ais(self._contact_views())
             self._ais_table_dirty = True
             self._refresh_ais_table()
+            if self._ais_text_dlg is not None and self._ais_text_dlg.isVisible():
+                self._ais_text_dlg.refresh()
         else:
             self._ais_redraw_pending = True     # just moved: next redraw tick
 
@@ -898,12 +895,22 @@ class MapTab(QWidget):
         t.lat, t.lon = round(lat, 6), round(lon, 6)
         self._engine.ais_contacts_changed(mmsi, reposition=True)
 
-    def _on_eais_format_changed(self, _index: int) -> None:
-        self._ais.eais_format = self._ais_format.currentData() or eais.FORMAT_V54
-        # Encrypted contacts resend their static data in the new format
-        for t in self._ais.targets:
-            if t.encrypted:
-                self._engine.ais.contact_changed(t.mmsi, reposition=False)
+
+    def _ais_send_text(self) -> None:
+        from ui.dialogs.eais_text_dialog import EaisTextDialog
+        if self._ais_text_dlg is None:
+            self._ais_text_dlg = EaisTextDialog(self, self._engine, self._config)
+        self._ais_text_dlg._config = self._config
+        self._ais_text_dlg.refresh()
+        self._ais_text_dlg.show()
+        self._ais_text_dlg.raise_()
+        self._ais_text_dlg.activateWindow()
+
+    def _ais_edit_transponder(self) -> None:
+        from ui.dialogs.transponder_dialog import TransponderDialog
+        dlg = TransponderDialog(self, self._config.transponder)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._config.transponder = dlg.result_config()
 
     def _ais_edit_keys(self) -> None:
         from ui.dialogs.ais_keys_dialog import AisKeysDialog

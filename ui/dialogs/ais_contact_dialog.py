@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
 
 from config.app_config import AisKeyConfig, AisTargetConfig
 from core.ais_sim import SHIP_TYPES, STATUS_ANCHORED, STATUS_MOORED, STATUS_UNDERWAY
-from core.eais_assets import ASSET_TYPES, OP_STATUSES, asset_label
 
 STATUS_CHOICES = [
     (STATUS_UNDERWAY, "Under way (moving)"),
@@ -52,6 +51,15 @@ class AisContactDialog(QDialog):
         self._callsign = QLineEdit(t.callsign)
         self._callsign.setMaxLength(7)
         form.addRow("Call sign:", self._callsign)
+
+        self._imo = QSpinBox()
+        self._imo.setRange(0, 9_999_999)
+        self._imo.setValue(max(0, min(9_999_999, int(t.imo))))
+        self._imo.setSpecialValueText("Not available")
+        self._imo.setToolTip("IMO number (7 digits), sent in the static data report\n"
+                             "(Class A and encrypted contacts). 0 = not available.")
+        self._imo_label = QLabel("IMO number:")
+        form.addRow(self._imo_label, self._imo)
 
         self._cls = QComboBox()
         self._cls.addItem("Class A (ships)", "A")
@@ -128,10 +136,9 @@ class AisContactDialog(QDialog):
         self._enc = QCheckBox("Encrypted (USCG EAIS)")
         self._enc.setChecked(t.encrypted)
         self._enc.setToolTip(
-            "Send this contact only as USCG Encrypted AIS (DAC 366, AES-128-ECB): a "
-            "situation report every 15/30 s and static data every 6 min, in the "
-            "EAIS format chosen on the AIS tab (v5.4: FID 38/39, v5: FID 11/12). "
-            "An ECDIS with the matching key shows it; the name is limited to 15 characters.")
+            "Send this contact only as USCG Encrypted AIS, Blue Force Tracking (EAIS IDD "
+            "v1.0, DAC 366, AES-128): message 8 FID 56 position report every 15/30 s "
+            "and FID 57 static data every 6 min. An ECDIS with the matching key shows it.")
         form.addRow("", self._enc)
         self._key = QComboBox()
         self._key.addItem("First enabled key", "")
@@ -145,25 +152,6 @@ class AisContactDialog(QDialog):
         self._key_label = QLabel("Key:")
         form.addRow(self._key_label, self._key)
 
-        self._asset = QComboBox()
-        for code, _label in ASSET_TYPES:
-            self._asset.addItem(asset_label(code), code)
-        idx = self._asset.findData(t.asset_type)
-        if idx < 0:
-            self._asset.addItem(asset_label(t.asset_type), t.asset_type)
-            idx = self._asset.count() - 1
-        self._asset.setCurrentIndex(idx)
-        self._asset.setToolTip("EAIS asset type (IDD Appendix 1), sent in the static data report")
-        self._asset_label = QLabel("Asset type:")
-        form.addRow(self._asset_label, self._asset)
-
-        self._op = QComboBox()
-        for code, label in OP_STATUSES:
-            self._op.addItem(f"{code} - {label}", code)
-        self._op.setCurrentIndex(max(0, self._op.findData(t.op_status)))
-        self._op.setToolTip("EAIS operational status, sent in each situation report")
-        self._op_label = QLabel("Op status:")
-        form.addRow(self._op_label, self._op)
         self._enc.toggled.connect(self._update_key_enabled)
 
         layout.addLayout(form)
@@ -190,8 +178,7 @@ class AisContactDialog(QDialog):
 
     def _update_key_enabled(self) -> None:
         on = self._enc.isChecked()
-        for w in (self._key, self._key_label, self._asset, self._asset_label,
-                  self._op, self._op_label):
+        for w in (self._key, self._key_label):
             w.setEnabled(on)
 
     def _accept(self) -> None:
@@ -211,6 +198,7 @@ class AisContactDialog(QDialog):
             mmsi=int(self._mmsi.text()),
             name=self._name.text().strip().upper(),
             callsign=self._callsign.text().strip().upper(),
+            imo=self._imo.value(),
             ais_class=self._cls.currentData(),
             ship_type=int(self._type.currentData()),
             length_m=self._length.value(),
@@ -224,6 +212,4 @@ class AisContactDialog(QDialog):
             random=False,      # edited or placed by the operator: never respawned
             encrypted=self._enc.isChecked(),
             key_name=self._key.currentData() if self._enc.isChecked() else "",
-            asset_type=int(self._asset.currentData()),
-            op_status=int(self._op.currentData()),
         )

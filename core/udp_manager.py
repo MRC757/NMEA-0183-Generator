@@ -16,50 +16,18 @@ from dataclasses import dataclass
 
 
 # ---------------------------------------------------------------------------
-# Same-PC helpers
+# Socket and host helpers
 # ---------------------------------------------------------------------------
 
 def bind_exclusive(sock: socket.socket) -> None:
     """
     Make the next bind() exclusive. On Windows, SO_EXCLUSIVEADDRUSE stops
-    another program (e.g. an ECDIS on the same PC) and this one from sharing
-    a UDP port, which would make Windows deliver each datagram to only one
-    of them. Elsewhere, simply not setting SO_REUSEADDR has the same effect.
+    another program and this one from silently sharing a UDP port (Windows
+    would then deliver each datagram to only one of them); a clash shows as
+    an error instead. Elsewhere, not setting SO_REUSEADDR has the same effect.
     """
     if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-
-
-_local_addrs: Optional[Set[str]] = None
-
-
-def local_addresses() -> Set[str]:
-    """IPv4/IPv6 addresses of this computer (cached)."""
-    global _local_addrs
-    if _local_addrs is None:
-        addrs = {"127.0.0.1", "::1", "0.0.0.0"}
-        try:
-            name = socket.gethostname()
-            addrs.update(socket.gethostbyname_ex(name)[2])
-            addrs.update(str(info[4][0]) for info in socket.getaddrinfo(name, None))
-        except OSError:
-            pass
-        _local_addrs = addrs
-    return _local_addrs
-
-
-def is_local_host(host: str) -> bool:
-    """True if `host` is this computer (loopback, localhost, or one of its IPs)."""
-    h = (host or "").strip().lower()
-    if not h:
-        return False
-    if h == "localhost" or h.endswith(".localhost"):
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-    except ValueError:
-        return h == socket.gethostname().lower()
-    return ip.is_loopback or str(ip) in local_addresses()
 
 
 _HOST_LABEL = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
@@ -100,23 +68,6 @@ def resolve_host(host: str) -> Tuple[Optional[str], str]:
     except OSError:
         return None, f"Host '{h}' could not be found (check the name or DNS)."
     return str(infos[0][4][0]), ""
-
-
-def udp_port_in_use(port: int) -> bool:
-    """
-    True if another program has UDP `port` bound on this computer, i.e. an
-    ECDIS on the same PC is listening on it. An exclusive bind to all
-    addresses fails whenever any socket holds the port, however it was bound.
-    """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        bind_exclusive(sock)
-        sock.bind(("0.0.0.0", int(port)))
-        return False
-    except OSError:
-        return True
-    finally:
-        sock.close()
 
 
 @dataclass
@@ -301,6 +252,11 @@ class UdpManager:
         except Exception as e:
             self._on_error(endpoint_id, f"UDP send error [{endpoint_id}]: {e}")
             return False
+
+    def can_send(self, endpoint_id: str) -> bool:
+        """True if the endpoint has an open send socket."""
+        with self._lock:
+            return endpoint_id in self._send_sockets
 
     def send_to_all(self, sentence: str) -> None:
         """Broadcast a sentence to all open send sockets."""

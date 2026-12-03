@@ -1,16 +1,12 @@
 """
 core/ais_crypto.py
-Cryptography for USCG Encrypted AIS (EAIS), per the EAIS Interface Design
-Description v5.4 (8 May 2017, Distribution A):
+Cryptography for USCG Encrypted AIS (EAIS): AES-128 in Electronic Code Book
+(ECB) mode. There is no IV, and the message layout zero-pads the payload to
+a multiple of 128 bits, so no cipher padding is added. (The EAIS IDD v1.0
+names only "AES" with a 128-bit key and has no IV field; the later IDD v5.4
+states ECB.)
 
-    * AES-128 in Electronic Code Book (ECB) mode for STEDS payloads
-      (no IV; the payload is zero-padded by the message layout to a multiple
-      of 128 bits, so no cipher padding is added)
-    * 16-bit CRC: the "reflected table driven" HDLC/PPP FCS of RFC 1662
-      (polynomial 0x1021, seed 0xFFFF, final XOR 0xFFFF), with the two
-      output bytes swapped, computed after encryption
-
-No key identifier is transmitted with STEDS traffic: a receiver tries the
+No key identifier is transmitted with EAIS traffic: a receiver tries the
 keys it holds. Uses the ``cryptography`` library (OpenSSL-backed).
 """
 
@@ -31,11 +27,6 @@ BLOCK_BITS = 128
 
 # Default test key (never use test keys operationally, or real keys here)
 TEST_KEY_HEX = "0123456789ABCDEF0123456789ABCDEF"
-
-# The IDD says the reflected CRC's lower and upper bytes are swapped. If a
-# receiver rejects every message even with the right key, this is the first
-# thing to try changing.
-CRC_SWAP_BYTES = True
 
 
 # ---------------------------------------------------------------------------
@@ -124,39 +115,3 @@ def decrypt_bits(bits: str, key_hex: str) -> str:
     dec = Cipher(algorithms.AES(_key(key_hex)), modes.ECB()).decryptor()
     return bytes_to_bits(dec.update(bits_to_bytes(bits)) + dec.finalize())
 
-
-# ---------------------------------------------------------------------------
-# CRC-16 (RFC 1662 FCS-16)
-# ---------------------------------------------------------------------------
-
-def _make_table():
-    table = []
-    for b in range(256):
-        v = b
-        for _ in range(8):
-            v = (v >> 1) ^ 0x8408 if v & 1 else v >> 1   # 0x8408 = 0x1021 reflected
-        table.append(v)
-    return table
-
-
-_FCS_TABLE = _make_table()
-
-
-def fcs16(data: bytes) -> int:
-    """RFC 1662 Appendix C.2 FCS-16 (= CRC-16/X-25; '123456789' -> 0x906E)."""
-    fcs = 0xFFFF
-    for b in data:
-        fcs = (fcs >> 8) ^ _FCS_TABLE[(fcs ^ b) & 0xFF]
-    return fcs ^ 0xFFFF
-
-
-def eais_crc(bits: str) -> int:
-    """The EAIS 16-bit checksum of a bit string (whole bytes expected)."""
-    crc = fcs16(bits_to_bytes(bits))
-    if CRC_SWAP_BYTES:
-        crc = ((crc & 0xFF) << 8) | (crc >> 8)
-    return crc
-
-
-def crc_ok(bits: str, crc: int) -> bool:
-    return eais_crc(bits) == crc

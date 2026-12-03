@@ -9,7 +9,7 @@ Supported messages
     18  Class B position report (CS)
     24  Class B static data, part A (name) and part B (type, call sign, size)
 
-Encrypted contacts use USCG EAIS message 26 instead (core/eais.py).
+Encrypted contacts use USCG EAIS message 8 instead (core/eais.py).
 
 Pure Python, no dependencies. Encoding steps:
     fields -> bit string -> 6-bit "armored" ASCII payload -> sentence(s)

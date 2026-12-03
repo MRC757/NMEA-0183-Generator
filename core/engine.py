@@ -13,14 +13,14 @@ from typing import List
 
 from config.app_config import AppConfig, NmeaSentenceConfig
 from core.com_port_manager import ComPortManager, PortStatus
-from core.udp_manager import UdpManager, UdpStatus, is_local_host
+from core.udp_manager import UdpManager, UdpStatus
 from core.scheduler import Scheduler, ScheduledSentence
 from core.nmea_parser import build_sentence, build_custom_sentence, parse_sentence, parse_fields
 from core.nmea_sentences import SENTENCE_LOOKUP
 from core.nmea_time import apply_system_time
 from core.ship_sim import ShipSimulator, apply_ship_state
 from core.ais_sim import AisTraffic
-from core import gnss_sim
+from core import gnss_sim, transponder
 from core.water_mask import default_water_mask
 
 SHIP_TICK_MS = 100   # simulation clock: own ship + AIS motion (10 Hz)
@@ -62,6 +62,9 @@ class NmeaEngine(QObject):
     # Emitted when AIS contacts move, or are added / edited / removed
     ais_changed = Signal()
 
+    # Emitted when a connected ECDIS changed the emulated transponder's settings
+    transponder_changed = Signal()
+
     def __init__(self, config: AppConfig, parent=None):
         super().__init__(parent)
         self._config = config
@@ -97,6 +100,12 @@ class NmeaEngine(QObject):
         self._ais_timer.setInterval(AIS_TICK_MS)
         self._ais_timer.timeout.connect(self._on_ais_tick)
         self._ais_timer.start()
+
+        # Emulated EAIS transponder: answer the ECDIS's queries. Received
+        # sentences arrive on I/O threads; this connection queues them to
+        # the main thread.
+        self.sentence_received.connect(self._answer_as_transponder)
+        self._reply_warned = set()
 
     # -----------------------------------------------------------------------
     # Lifecycle
@@ -216,6 +225,28 @@ class NmeaEngine(QObject):
             self.ais.contact_changed(mmsi, reposition)
         self.ais_changed.emit()
 
+    def send_ais_text(self, from_mmsi: int, text: str, dest_mmsi: int | None = None) -> str:
+        """
+        Send an FID 55 encrypted text message from an encrypted contact to the
+        AIS outputs. Returns '' when sent, else why it wasn't.
+        """
+        return self._send_ais_built(lambda: self.ais.text_sentences(from_mmsi, text,
+                                                                     dest_mmsi))
+
+    def _send_ais_built(self, build) -> str:
+        settings = self._config.ais
+        if not self._running:
+            return "Start transmitting first (Start on the toolbar)."
+        if not (settings.enabled and settings.outputs):
+            return "Turn on AIS transmit and choose an output first."
+        lines, problem = build()
+        if problem:
+            return problem
+        outputs = list(settings.outputs)
+        for line in lines:
+            self._dispatch(outputs, line)
+        return ""
+
     def _on_ais_tick(self) -> None:
         settings = self._config.ais
         if not (self._running and settings.enabled and settings.outputs):
@@ -232,7 +263,7 @@ class NmeaEngine(QObject):
     # -----------------------------------------------------------------------
 
     def bound_udp_ports(self):
-        """Local UDP ports this program has bound (for the same-PC port check)."""
+        """Local UDP ports this program has bound."""
         return self._udp.bound_local_ports()
 
     def available_com_ports(self) -> List[str]:
@@ -294,27 +325,10 @@ class NmeaEngine(QObject):
         for udp in self._config.udp_endpoints:
             if not udp.enabled:
                 continue
-            eid = UdpManager.make_endpoint_id(udp.host, udp.port)
-            local = is_local_host(udp.host)
             if udp.send:
-                local_port = udp.local_port
-                if local and local_port == udp.port:
-                    # Binding the target's own port would steal it from the
-                    # program (ECDIS) listening there on this PC
-                    self.error_occurred.emit(
-                        eid, f"Local port {local_port} ignored: it is the port the "
-                             f"program on this PC listens on.")
-                    local_port = 0
-                self._udp.open_send(udp.host, udp.port, local_port)
+                self._udp.open_send(udp.host, udp.port, udp.local_port)
             if udp.receive:
-                listen = udp.listen_port or udp.port
-                if local and listen == udp.port:
-                    self.error_occurred.emit(
-                        eid, f"Receive skipped: listening on port {listen} would "
-                             f"share it with the program on this PC. Set a different "
-                             f"Listen Port to receive.")
-                else:
-                    self._udp.open_receive(udp.host, udp.port, udp.listen_port)
+                self._udp.open_receive(udp.host, udp.port, udp.listen_port)
 
     def _load_sentences(self) -> None:
         """Register all sentences with the scheduler (it skips disabled ones),
@@ -400,6 +414,34 @@ class NmeaEngine(QObject):
     def _on_udp_received(self, endpoint_id: str, raw: str) -> None:
         self.sentence_received.emit(endpoint_id, raw)
         self._try_parse(endpoint_id, raw)
+
+    def _answer_as_transponder(self, source_id: str, raw: str) -> None:
+        """Reply to a query from a connected ECDIS (see core/transponder.py)
+        through the connection it came from."""
+        if not self._running:
+            return
+        keys = [k.key_hex for k in self._config.ais.keys if k.enabled]
+        for line in raw.splitlines():
+            replies, changed, note, info = transponder.handle(
+                line, self._config.transponder, keys)
+            if note:
+                self.error_occurred.emit(source_id, note)
+            if info:
+                # What the ECDIS asked its transponder to send (Monitor: Parsed Fields)
+                kind = "ABM" if "ABM" in line[:7].upper() else "BBM"
+                self.sentence_parsed.emit(source_id, f"ECDIS {kind}",
+                                          {k: str(v) for k, v in info.items()})
+            if replies and source_id.startswith("UDP:") and not self._udp.can_send(source_id):
+                if source_id not in self._reply_warned:
+                    self._reply_warned.add(source_id)
+                    self.error_occurred.emit(
+                        source_id, "Transponder replies not sent: tick Send on this "
+                                   "UDP endpoint so the ECDIS gets its answers.")
+                continue
+            for reply in replies:
+                self._dispatch([source_id], reply)
+            if changed:
+                self.transponder_changed.emit()
 
     def _on_error(self, source_id: str, msg: str) -> None:
         self.error_occurred.emit(source_id, msg)

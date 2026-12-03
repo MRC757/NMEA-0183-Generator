@@ -34,7 +34,7 @@ class AisKeysDialog(QDialog):
         layout = QVBoxLayout(self)
 
         intro = QLabel(
-            "AES-128 keys for USCG Encrypted AIS (EAIS v5.4) contacts. Enter a key "
+            "AES-128 keys for USCG Encrypted AIS (EAIS) contacts. Enter a key "
             "as 32 hex characters or 16 ASCII characters. The ECDIS must hold the "
             "same key (enter it there by hand); messages carry no key ID, so the "
             "receiver tries each key it has. Use test or training keys only.")

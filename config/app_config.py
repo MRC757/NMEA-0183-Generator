@@ -113,6 +113,7 @@ class AisTargetConfig:
     mmsi: int = 0
     name: str = ""
     callsign: str = ""
+    imo: int = 0                   # IMO number (0 = not available)
     ais_class: str = "A"           # "A" or "B"
     ship_type: int = 70            # ITU ship type code (70 = cargo)
     length_m: float = 100.0
@@ -124,10 +125,8 @@ class AisTargetConfig:
     sog: float = 0.0               # knots
     destination: str = ""
     random: bool = False           # created by "Add random contacts"
-    encrypted: bool = False        # send as USCG EAIS (message 26, FID 38/39)
+    encrypted: bool = False        # send as USCG EAIS (IDD v1.0, message 8 FID 56/57)
     key_name: str = ""             # key to use ("" = first enabled key)
-    asset_type: int = 0            # EAIS asset type (IDD Appendix 1; 0 = not specified)
-    op_status: int = 1             # EAIS operational status (1 = ops normal)
 
 
 @dataclass
@@ -147,11 +146,43 @@ class AisConfig:
     random_range_nm: float = 20.0
     mmsi_base: int = 999000001                     # first MMSI for generated contacts
     random_encrypted_pct: int = 0                  # share of random contacts encrypted
-    # USCG EAIS format for encrypted contacts: "v5.4" = message 26 FID 38/39
-    # (2017), "v5" = message 25 FID 11/12 (2016)
-    eais_format: str = "v5.4"
     targets: List[AisTargetConfig] = field(default_factory=list)
     keys: List[AisKeyConfig] = field(default_factory=lambda: [AisKeyConfig()])
+
+
+@dataclass
+class TransponderConfig:
+    """
+    Emulated EAIS transponder: answers a connected ECDIS's queries
+    ($--AIQ,ACA / SSD / VSD and $PUCG,STEDS,Q) like a configured transponder,
+    and takes SSD / VSD / $PUCG,STEDS,S settings sent to it.
+    """
+    enabled: bool = True              # reply to queries
+    # Own-ship static data (SSD)
+    name: str = "NMEA TOOL"
+    callsign: str = ""
+    to_bow: int = 0                   # antenna position, metres (A, B, C, D)
+    to_stern: int = 0
+    to_port: int = 0
+    to_starboard: int = 0
+    # Voyage static data (VSD)
+    ship_type: int = 55               # ITU ship type (55 = law enforcement)
+    draught_m: float = 0.0
+    persons: int = 0                  # persons on board (0 = not available)
+    destination: str = ""
+    nav_status: int = 0               # 0 = under way using engine
+    eta_month: int = 0                # 0 = not available
+    eta_day: int = 0
+    eta_hour: int = 24                # 24 = not available
+    eta_minute: int = 60              # 60 = not available
+    # $PUCG,STEDS settings (message selection is always 1 = messages 6/8)
+    steds_transmit_mode: int = 0      # 0 normal, 1 receive-only, 2 restricted
+    steds_nv_persist: int = 0         # 0 last mode, 1 restricted at power-up
+    steds_unit_type: int = 0          # 0 vessel, 1 aircraft
+    steds_asset_type: int = 0         # 0 - 1023
+    # AIS channels (ACA)
+    channel_a: int = 2087
+    channel_b: int = 2088
 
 
 @dataclass
@@ -163,6 +194,7 @@ class AppConfig:
     monitor: MonitorFilterConfig = field(default_factory=MonitorFilterConfig)
     ship_sim: ShipSimConfig = field(default_factory=ShipSimConfig)
     ais: AisConfig = field(default_factory=AisConfig)
+    transponder: TransponderConfig = field(default_factory=TransponderConfig)
     window_width: int = 1200
     window_height: int = 800
     window_x: int = 100
@@ -232,6 +264,9 @@ class AppConfig:
             if isinstance(ais.get("keys"), list):
                 config.ais.keys = [_build(AisKeyConfig, k) for k in ais["keys"]
                                    if isinstance(k, dict)]
+        tp = data.get("transponder", {})
+        config.transponder = (_build(TransponderConfig, tp) if isinstance(tp, dict)
+                              else TransponderConfig())
 
         return config
 
