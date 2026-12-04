@@ -342,6 +342,10 @@ SIM_FIELDS: Dict[str, frozenset] = {
     "DPT": frozenset({"depth"}),
 }
 
+# Sentences that carry own-ship position: these follow the simulation while
+# it runs, whether or not their "use ship simulation" box is ticked
+POSITION_SENTENCES = frozenset(k for k, v in SIM_FIELDS.items() if "latitude" in v)
+
 FT_PER_M = 1 / 0.3048
 FATHOMS_PER_M = 1 / 1.8288
 KMH_PER_KN = 1.852

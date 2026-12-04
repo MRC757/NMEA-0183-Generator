@@ -57,6 +57,44 @@ def _int(value: str, lo: int, hi: int, default: int) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Own-ship reports (!AIVDO): what a transponder outputs about its own vessel.
+# The ECDIS fills its AIS "Own Ship" page from these.
+# ---------------------------------------------------------------------------
+
+VDO_POSITION_S = 1.0          # message 1, once a second (IEC 61993-2)
+VDO_STATIC_S = 360.0          # message 5, every 6 minutes and after changes
+
+
+def _vdo(bits: str, seq_id: int = 0) -> List[str]:
+    payload, fill = ais.armor(bits)
+    return ais.to_sentences(payload, fill, "A", seq_id, talker="AIVDO")
+
+
+def vdo_position(cfg, lat: float, lon: float, sog: float, cog: Optional[float],
+                 heading: Optional[float], rot: Optional[float], second: int) -> List[str]:
+    """Own-ship message 1 as !AIVDO."""
+    return _vdo(ais.msg1_bits(int(cfg.mmsi), lat, lon, sog, cog, heading,
+                              nav_status=int(cfg.nav_status), rot=rot, second=second))
+
+
+def vdo_static(cfg, seq_id: int = 0) -> List[str]:
+    """Own-ship message 5 (static and voyage data) as !AIVDO."""
+    return _vdo(ais.msg5_bits(
+        int(cfg.mmsi), cfg.name, cfg.callsign, int(cfg.ship_type),
+        int(cfg.to_bow), int(cfg.to_stern), int(cfg.to_port), int(cfg.to_starboard),
+        imo=int(cfg.imo), draught=float(cfg.draught_m), destination=cfg.destination,
+        eta=(int(cfg.eta_month), int(cfg.eta_day), int(cfg.eta_hour),
+             int(cfg.eta_minute))), seq_id)
+
+
+def static_signature(cfg) -> tuple:
+    """Everything message 5 carries: resend it when this changes."""
+    return (cfg.mmsi, cfg.imo, cfg.name, cfg.callsign, cfg.ship_type, cfg.to_bow,
+            cfg.to_stern, cfg.to_port, cfg.to_starboard, cfg.draught_m,
+            cfg.destination, cfg.eta_month, cfg.eta_day, cfg.eta_hour, cfg.eta_minute)
+
+
+# ---------------------------------------------------------------------------
 # Replies
 # ---------------------------------------------------------------------------
 

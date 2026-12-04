@@ -172,7 +172,7 @@ def _traffic(targets, keys=None, **kw):
 def _collect(traffic, seconds=4.0, start=0.0):
     lines = []
     for tenth in range(int(seconds * 10)):
-        lines += [l.strip() for l in traffic.due_sentences(start + tenth / 10, 25, minute=7)]
+        lines += [l.strip() for l in traffic.due_sentences(start + tenth / 10, 25)]
     return lines
 
 
@@ -231,7 +231,7 @@ def test_eais_rates():
     times = {555000005: [], 555000006: []}
     for tenth in range(0, 6000):                          # 10 minutes
         now = tenth / 10
-        for l in traffic.due_sentences(now, 0, minute=0):
+        for l in traffic.due_sentences(now, 0):
             d = eais.decode_sentence(l, [TEST_KEY_HEX])
             if d and d["fid"] == 56:
                 times[d["mmsi"]].append(now)
@@ -246,7 +246,7 @@ def test_static_every_six_minutes():
     _cfg, traffic = _traffic([t])
     statics = []
     for tenth in range(0, 7300):
-        lines = traffic.due_sentences(tenth / 10, 0, minute=0)
+        lines = traffic.due_sentences(tenth / 10, 0)
         if any(d["fid"] == 57 for d in eais.decode_sentences(lines, [TEST_KEY_HEX])):
             statics.append(tenth / 10)
     assert len(statics) == 3 and round(statics[1] - statics[0], 1) == 360.0
@@ -334,3 +334,31 @@ def test_old_configs_still_load():
     assert t.mmsi == 5 and t.encrypted and t.imo == 0
     assert not hasattr(t, "asset_type") and not hasattr(old.ais, "eais_format")
     assert not hasattr(old.ais, "encrypted_framing")
+
+
+# ---------------------------------------------------------------------------
+# Known-answer sentences (test key): the encoder must keep producing these
+# ---------------------------------------------------------------------------
+
+KNOWN_SENTENCES = {
+    "position": ["!AIVDM,1,1,,A,8>pf7hiKf2`gOSb9K;=8<phRbmjGEjoqVfDow67>8SNni<ackWIf,0*13"],
+    "static": ["!AIVDM,2,1,1,B,8>pf7hiKfCFUa?va=RtR>JS1742=:P6iDcGDe@d5kd4M9`A4`S<9lC9Suaq4,0*4B",
+               "!AIVDM,2,2,1,B,1SpMff;3vAjH=V:GeT@5:9rI3@0AqBomlrH,2*5B"],
+    "text": ["!AIVDM,1,1,,A,8>pf7hiKesfPW:`kHe2vmTcIcIevl3t,2*67"],
+    "text6": ["!AIVDM,1,1,,B,6>pf7hiGOuM`FsNs`9jb<n;@geI:nJnKOe0w,0*30"],
+}
+
+
+def test_known_answer_sentences():
+    built = {
+        "position": (eais.position_bits(999000003, TEST_KEY_HEX, 33.1, -91.15, 20.0, 190.0,
+                                        heading=190, nav_status=0, rot=0.0, second=30), "A"),
+        "static": (eais.static_bits(999000003, TEST_KEY_HEX, "CG25231", "SHARK", 55,
+                                    ais.dimensions(10, 3), 1.0, "", imo=9074729), "B"),
+        "text": (eais.text_bits(999000003, TEST_KEY_HEX, "TEST 123"), "A"),
+        "text6": (eais.text_bits(999000003, TEST_KEY_HEX, "TEST 123", dest_mmsi=366999002), "B"),
+    }
+    for name, (bits, channel) in built.items():
+        assert [l.strip() for l in ais.encode(bits, channel, 1)] == KNOWN_SENTENCES[name], name
+    decoded = eais.decode_sentences(sum(KNOWN_SENTENCES.values(), []), [TEST_KEY_HEX])
+    assert [d["fid"] for d in decoded] == [56, 57, 55, 55]

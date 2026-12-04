@@ -18,13 +18,24 @@ from core.scheduler import Scheduler, ScheduledSentence
 from core.nmea_parser import build_sentence, build_custom_sentence, parse_sentence, parse_fields
 from core.nmea_sentences import SENTENCE_LOOKUP
 from core.nmea_time import apply_system_time
-from core.ship_sim import ShipSimulator, apply_ship_state
+from core.ship_sim import ShipSimulator, apply_ship_state, POSITION_SENTENCES
 from core.ais_sim import AisTraffic
 from core import gnss_sim, transponder
+from core.session_log import SessionLog
 from core.water_mask import default_water_mask
 
 SHIP_TICK_MS = 100   # simulation clock: own ship + AIS motion (10 Hz)
 AIS_TICK_MS = 200    # how often due AIS messages are checked/sent
+
+
+def _nmea_degrees(value: str, hemisphere: str):
+    """NMEA ddmm.mmmm / dddmm.mmmm + N/S/E/W -> signed degrees, or None."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    deg = int(v // 100) + (v % 100) / 60.0
+    return -deg if (hemisphere or "").upper() in ("S", "W") else deg
 
 
 def _water_function():
@@ -65,6 +76,9 @@ class NmeaEngine(QObject):
     # Emitted when a connected ECDIS changed the emulated transponder's settings
     transponder_changed = Signal()
 
+    # Record to file started, stopped or failed
+    recording_changed = Signal()
+
     def __init__(self, config: AppConfig, parent=None):
         super().__init__(parent)
         self._config = config
@@ -101,11 +115,26 @@ class NmeaEngine(QObject):
         self._ais_timer.timeout.connect(self._on_ais_tick)
         self._ais_timer.start()
 
+        # Record to file (Monitor tab): every sentence sent and received,
+        # with UTC timestamps, whatever the Monitor's filters show
+        self.recorder = SessionLog()
+        self.error_occurred.connect(lambda src, msg: self.recorder.write("ERROR", src, msg))
+        self.sentence_parsed.connect(self._record_parsed)
+        self._record_timer = QTimer(self)
+        self._record_timer.setInterval(1000)
+        self._record_timer.timeout.connect(self._flush_recording)
+        self._record_timer.start()
+
         # Emulated EAIS transponder: answer the ECDIS's queries. Received
         # sentences arrive on I/O threads; this connection queues them to
         # the main thread.
         self.sentence_received.connect(self._answer_as_transponder)
         self._reply_warned = set()
+        # Own-ship !AIVDO reports (see _own_ship_vdo)
+        self._vdo_next_pos = 0.0
+        self._vdo_next_static = 0.0
+        self._vdo_static_sig = None
+        self._vdo_seq = 0
 
     # -----------------------------------------------------------------------
     # Lifecycle
@@ -252,11 +281,49 @@ class NmeaEngine(QObject):
         if not (self._running and settings.enabled and settings.outputs):
             return
         utc = datetime.now(timezone.utc)
-        lines = self.ais.due_sentences(time.monotonic(), utc.second,
-                                       running=self._sim_running, minute=utc.minute)
+        now = time.monotonic()
+        lines = self.ais.due_sentences(now, utc.second, running=self._sim_running)
+        lines += self._own_ship_vdo(now, utc.second)
         outputs = list(settings.outputs)
         for line in lines:
             self._dispatch(outputs, line)
+
+    def _own_ship_vdo(self, now: float, second: int) -> List[str]:
+        """The emulated transponder's own-ship reports (!AIVDO), when due."""
+        tp = self._config.transponder
+        if not tp.send_own_ship:
+            return []
+        out: List[str] = []
+        sig = transponder.static_signature(tp)
+        if sig != self._vdo_static_sig or now >= self._vdo_next_static:
+            self._vdo_static_sig = sig
+            self._vdo_next_static = now + transponder.VDO_STATIC_S
+            self._vdo_seq = (self._vdo_seq + 1) % 10
+            out += transponder.vdo_static(tp, self._vdo_seq)
+        if now >= self._vdo_next_pos:
+            fix = self.own_ship_fix()
+            if fix is not None:
+                self._vdo_next_pos = now + transponder.VDO_POSITION_S
+                out += transponder.vdo_position(tp, *fix, second=second)
+        return out
+
+    def own_ship_fix(self):
+        """(lat, lon, sog, cog, heading, rot) of own ship: the ship simulation,
+        else the position typed into GGA / RMC / GLL; None if there is none."""
+        st = self.ship_sim.state
+        if st is not None:
+            sog = st.sog if self._sim_running else 0.0
+            return st.lat, st.lon, sog, st.cog, st.heading, st.rot
+        sentences = sorted(self._config.sentences, key=lambda c: not c.enabled)
+        for sid in ("GGA", "RMC", "GLL"):
+            for c in sentences:
+                if c.sentence_id != sid or c.is_custom:
+                    continue
+                lat = _nmea_degrees(c.fields.get("latitude", ""), c.fields.get("lat_dir", ""))
+                lon = _nmea_degrees(c.fields.get("longitude", ""), c.fields.get("lon_dir", ""))
+                if lat is not None and lon is not None:
+                    return lat, lon, 0.0, None, None, None
+        return None
 
     # -----------------------------------------------------------------------
     # Public helpers
@@ -350,6 +417,7 @@ class NmeaEngine(QObject):
                     self._udp.send(oid, line)
                 else:
                     self._com.send(oid, line)
+                self.recorder.write("TX", oid, line)
                 # Signal to UI (thread-safe via Qt)
                 self.sentence_sent.emit(oid, line)
 
@@ -378,7 +446,9 @@ class NmeaEngine(QObject):
         sentence_id = cfg.sentence_id
         talker_id = cfg.talker_id
         fields = cfg.fields
-        if cfg.use_ship_sim:
+        # Position sentences always follow the simulation while it runs, so
+        # GGA / GLL / GNS / RMC can't report different positions
+        if cfg.use_ship_sim or (self._sim_running and sentence_id in POSITION_SENTENCES):
             fields = apply_ship_state(sentence_id, fields, self.ship_sim.state)
         if cfg.use_system_time:
             fields = apply_system_time(sentence_id, fields)
@@ -407,11 +477,38 @@ class NmeaEngine(QObject):
     # Use Qt signals to marshal back to main thread safely.
     # -----------------------------------------------------------------------
 
+    def _record_parsed(self, source_id: str, sentence_id: str, parsed: dict) -> None:
+        fields = "  ".join(f"{k}={v}" for k, v in parsed.items() if v)
+        self.recorder.write("PARSED", source_id, f"{sentence_id}:  {fields}")
+
+    def _flush_recording(self) -> None:
+        """Write buffered lines to disk once a second; report a failure once."""
+        rec = self.recorder
+        if not rec.active and not rec.error:
+            return
+        rec.flush()
+        if rec.error:
+            msg, rec.error = rec.error, ""
+            self.recording_changed.emit()
+            self.error_occurred.emit("Recorder", msg)
+
+    def start_recording(self, folder: str) -> str:
+        """Record to a new file in `folder`. Returns '' or why not."""
+        err = self.recorder.start(folder)
+        self.recording_changed.emit()
+        return err
+
+    def stop_recording(self) -> None:
+        self.recorder.stop()
+        self.recording_changed.emit()
+
     def _on_com_received(self, port_name: str, raw: str) -> None:
+        self.recorder.write("RX", port_name, raw)
         self.sentence_received.emit(port_name, raw)
         self._try_parse(port_name, raw)
 
     def _on_udp_received(self, endpoint_id: str, raw: str) -> None:
+        self.recorder.write("RX", endpoint_id, raw)
         self.sentence_received.emit(endpoint_id, raw)
         self._try_parse(endpoint_id, raw)
 

@@ -230,3 +230,80 @@ def test_engine_says_when_send_is_off(app):
     got, errors = _run_engine(app, send=False)
     assert got == []
     assert len([e for e in errors if "tick Send" in e]) == 1   # said once, not per query
+
+
+# ---------------------------------------------------------------------------
+# Own-ship reports (!AIVDO) for the ECDIS's AIS "Own Ship" page
+# ---------------------------------------------------------------------------
+
+def _vdo_bits(lines):
+    from core import eais
+    payload = "".join(_fields(l)[5] for l in lines)
+    fill = int(_fields(lines[-1])[6])
+    return eais.dearmor(payload, fill)
+
+
+def test_vdo_position_is_own_ship_message_1():
+    c = _cfg(mmsi=366999001, nav_status=0)
+    lines = tp.vdo_position(c, 33.0455, -91.1645, 10.0, 190.0, 190.0, 0.0, second=12)
+    assert len(lines) == 1 and lines[0].startswith("!AIVDO,1,1,,A,")
+    b = _vdo_bits(lines)
+    assert int(b[0:6], 2) == 1 and int(b[8:38], 2) == 366999001
+    assert int(b[50:60], 2) == 100                                   # 10.0 kn
+    lon = int(b[61:89], 2) - (1 << 28 if b[61] == "1" else 0)
+    lat = int(b[89:116], 2) - (1 << 27 if b[89] == "1" else 0)
+    assert abs(lon / 600000 + 91.1645) < 1e-5 and abs(lat / 600000 - 33.0455) < 1e-5
+
+
+def test_vdo_static_is_own_ship_message_5():
+    from core.ais import sixbit_clean
+    c = _cfg(mmsi=366999001, imo=9074729)
+    lines = tp.vdo_static(c, seq_id=3)
+    assert len(lines) == 2 and all(l.startswith("!AIVDO,2,") for l in lines)
+    b = _vdo_bits(lines)
+    assert int(b[0:6], 2) == 5 and int(b[8:38], 2) == 366999001
+    assert int(b[40:70], 2) == 9074729
+    assert int(b[232:240], 2) == 55                                  # ship type
+
+
+def test_static_signature_follows_settings():
+    c = _cfg()
+    before = tp.static_signature(c)
+    c.destination = "MEMPHIS"
+    assert tp.static_signature(c) != before
+
+
+def test_engine_sends_own_ship_vdo(app):
+    from PySide6.QtWidgets import QApplication
+    from core.engine import NmeaEngine
+    ecdis = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ecdis.bind(("127.0.0.1", 0))
+    ecdis.settimeout(0.05)
+    out = f"UDP:127.0.0.1:{ecdis.getsockname()[1]}"
+    cfg = AppConfig()
+    cfg.udp_endpoints = [UdpEndpointConfig(host="127.0.0.1", port=ecdis.getsockname()[1],
+                                           enabled=True, send=True, receive=False)]
+    cfg.ais.enabled, cfg.ais.outputs, cfg.ais.targets = True, [out], []
+    from config.app_config import NmeaSentenceConfig
+    cfg.sentences = [NmeaSentenceConfig(sentence_id="GGA", enabled=False, fields={
+        "latitude": "3302.730", "lat_dir": "N", "longitude": "09109.870", "lon_dir": "W"})]
+    engine = NmeaEngine(cfg)
+    engine.start()
+    got = []
+    try:
+        end = time.time() + 2.5
+        while time.time() < end:
+            QApplication.processEvents()
+            try:
+                got.append(ecdis.recvfrom(4096)[0].decode().strip())
+            except socket.timeout:
+                pass
+    finally:
+        engine.stop()
+        ecdis.close()
+    vdo = [g for g in got if g.startswith("!AIVDO")]
+    assert sum(1 for g in vdo if g.startswith("!AIVDO,2,")) == 2       # message 5 once
+    positions = [g for g in vdo if g.startswith("!AIVDO,1,1")]
+    assert 2 <= len(positions) <= 3                                    # once a second
+    b = _vdo_bits(positions[:1])
+    assert int(b[8:38], 2) == 999000000

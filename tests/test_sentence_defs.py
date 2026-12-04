@@ -80,3 +80,18 @@ def test_value_from_older_file_is_shown_not_replaced(app):
         assert cfg.fields["course_ref"] == "T"
     finally:
         engine.stop()
+
+
+def test_vdm_vdo_removed_from_library_and_old_configs():
+    """AIS comes from the Map tab's AIS panel; manual VDM/VDO entries sent an
+    empty $GPVDM and are dropped from older config files."""
+    from config.app_config import AppConfig
+    from core.nmea_sentences import SENTENCE_LOOKUP
+    assert "VDM" not in SENTENCE_LOOKUP and "VDO" not in SENTENCE_LOOKUP
+    cfg = AppConfig._from_dict({"sentences": [
+        {"sentence_id": "VDM", "talker_id": "GP"},
+        {"sentence_id": "VDO"},
+        {"sentence_id": "GGA"},
+        {"sentence_id": "VDM", "is_custom": True, "custom_template": "AIVDM,1,1,,A,X,0"},
+    ]})
+    assert [(s.sentence_id, s.is_custom) for s in cfg.sentences] == [("GGA", False), ("VDM", True)]

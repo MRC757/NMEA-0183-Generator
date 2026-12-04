@@ -437,24 +437,6 @@ STANDARD_SENTENCES: List[NmeaSentenceDef] = [
         NmeaFieldDef("speed_unit", "Speed Unit", choices=["K","N","S"], default="N"),
     ]),
 
-    # --- AIS ---
-    NmeaSentenceDef("VDM", "AIS VHF Data-Link Message (other vessels)", category="AIS", fields=[
-        NmeaFieldDef("num_msgs", "Total Number of Sentences", default="1"),
-        NmeaFieldDef("msg_num", "Sentence Number", default="1"),
-        NmeaFieldDef("seq_id", "Sequential Message Identifier", default=""),
-        NmeaFieldDef("radio_channel", "Radio Channel", choices=["A","B"], default="A"),
-        NmeaFieldDef("payload", "Data Payload (6-bit ASCII encoded)", default=""),
-        NmeaFieldDef("fill_bits", "Number of Fill Bits", default="0"),
-    ]),
-
-    NmeaSentenceDef("VDO", "AIS VHF Data-Link Own-Vessel Report", category="AIS", fields=[
-        NmeaFieldDef("num_msgs", "Total Number of Sentences", default="1"),
-        NmeaFieldDef("msg_num", "Sentence Number", default="1"),
-        NmeaFieldDef("seq_id", "Sequential Message Identifier", default=""),
-        NmeaFieldDef("radio_channel", "Radio Channel", choices=["A","B"], default="A"),
-        NmeaFieldDef("payload", "Data Payload (6-bit ASCII encoded)", default=""),
-        NmeaFieldDef("fill_bits", "Number of Fill Bits", default="0"),
-    ]),
 ]
 
 # Build a lookup dict for quick access by sentence_id

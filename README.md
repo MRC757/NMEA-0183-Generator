@@ -25,12 +25,12 @@ Output follows the **NMEA 0183 version 2.3** sentence layouts (see
 | **Multiple UDP endpoints** | Perle UDP-to-Serial, broadcast, unicast — send and/or receive per endpoint |
 | **Per-sentence TX rates** | Independent Hz setting per sentence (0.1–100 Hz, 5ms scheduler resolution) |
 | **Output routing** | Assign each sentence to any combination of COM and UDP outputs |
-| **Live monitor** | Colour-coded TX / RX / parsed fields / errors — filterable, pausable, saveable |
+| **Live monitor** | Colour-coded TX / RX / parsed fields / errors — filterable, pausable, saveable; **Record to file** saves every sentence sent and received with UTC timestamps (a new file per recording, in Documents\NMEA Tool Logs or a folder you choose) |
 | **Dark mode** | Full Fusion dark palette |
 | **System tray** | Optional: the close button can keep the app running in the tray (View → Minimize to Tray on Close). Double-click the tray icon to restore |
 | **Configuration files** | File → Open / Save / Save As / Open Recent; save setups anywhere and switch between them. The last-used file reopens at launch (default: `%USERPROFILE%\.nmea_tool\nmea_tool_config.json`) |
 | **Ship simulator on a map** | Built-in North America map with major rivers (no download). Click to lay waypoints; a simulated ship sails them with realistic turns and drives position, heading, speed and depth sentences |
-| **Encrypted AIS (USCG EAIS)** | Contacts can be sent as USCG Encrypted AIS Blue Force Tracking (EAIS IDD v1.0: message 8, FID 56/57, AES-128); encrypted text messages (FID 55); AES-128 key manager |
+| **Encrypted AIS (USCG EAIS)** | Contacts can be sent as USCG Encrypted AIS Blue Force Tracking (EAIS IDD v1.0: message 8, FID 56/57, AES-128); encrypted text messages (FID 55); emulated EAIS transponder; AES-128 key manager ([details](docs/EAIS.md)) |
 | **Simulated AIS traffic** | Add moored, anchored and moving AIS contacts on the map, or N random contacts within 20 NM; sends `!AIVDM` messages 1, 5, 18 and 24 at realistic ITU-R M.1371 rates |
 | **Computer clock time** | GGA, RMC, GLL, ZDA and other time-bearing sentences take UTC time/date from the PC clock (per-sentence toggle on the Fields tab) |
 | **Zero end-user install** | Portable folder built with PyInstaller — unzip and run |
@@ -46,6 +46,10 @@ nmea_tool/
 ├── requirements.txt                 Development dependencies
 ├── pytest.ini                       Test configuration
 ├── .gitignore
+├── .gitattributes                   Line endings (LF) and binary file types
+│
+├── docs/
+│   └── EAIS.md                      Encrypted AIS (USCG EAIS): formats, transponder
 │
 ├── .vscode/
 │   ├── settings.json                Python interpreter, formatter, paths
@@ -343,7 +347,10 @@ routed to every configured output, with position, heading, speed and depth
 taken from the ship and time from the PC clock. To have any other supported
 sentence follow the ship, tick **Driven by ship simulator** on the Fields tab
 (GGA, GLL, GNS, RMC, VTG, HDT, VHW, ROT, DPT, DBT, DBS, DBK). The ship's
-fields are then greyed out there.
+fields are then greyed out there. While the simulation runs, the position
+sentences (GGA, GLL, GNS, RMC) always follow the ship, ticked or not, so
+they can never report different positions; when it's paused or reset, the
+typed values are used again.
 
 The route, speed, depth, end-of-route choice, turn rate and map view are
 saved in the configuration file. The map is drawn from Natural Earth data
@@ -394,121 +401,17 @@ AIS transmissions.
 
 ### Encrypted AIS (USCG EAIS)
 
-A contact marked **Encrypted (USCG EAIS)** in its dialog is sent **only** as
-USCG Encrypted AIS (DAC 366). It sends no plain AIS, the way a transponder
-in *Restricted* mode behaves. Other contacts stay plain on the same output.
-**Encrypted %** under *Random traffic* makes that share of new random
-contacts encrypted. Encrypted contacts are drawn in blue with **[E]** and
-marked 🔒 in the contact list.
+A contact marked **Encrypted (USCG EAIS)** is sent **only** as USCG Encrypted
+AIS (DAC 366), in the EAIS IDD v1.0 (2014) Blue Force Tracking format:
+message 8 FID 56 position reports, FID 57 static data and FID 55 text, all
+AES-128. Set the ECDIS's STEDS message selection to 6/8 and give both the
+same key (**🔑 Keys…** on the AIS tab). **✉ Text…** sends encrypted text, and
+the generator answers the ECDIS's queries like a configured EAIS transponder
+(**📡 Transponder…**). Use test or training keys only.
 
-The format is the *EAIS Interface Design Description* **v1.0 (4 June 2014)**
-"Blue Force Tracking" (BFT) format in AIS messages 6/8. Set the ECDIS's
-STEDS **message selection to 6/8**. In the `$PUCG,STEDS` sentence that is
-the third field, `1` ("use VDL messages 6/8 for encrypted transmissions").
-An ECDIS set to 25/26 reads other formats and won't show these contacts.
-
-| | Position report | Static data report |
-|---|---|---|
-| FID | **56** | **57** |
-| Fields | the message 1 fields without message ID and repeat indicator: nav status, ROT, SOG, accuracy, position, COG, heading, time stamp, RAIM, comm state | the message 5 fields without message ID and repeat indicator: AIS version, IMO, call sign, name, ship type, dimensions, EPFD, ETA, draught, destination, DTE |
-| AIS message | 8, 312 bits, one `!AIVDM` sentence | 8, 568 bits, two `!AIVDM` sentences |
-| Sent | every 15 s, or every 30 s once below 3 kn for 3 minutes | every 6 minutes, and at once when you press OK on the contact |
-
-```
-type 8 | repeat | MMSI | spare 2                                 (40 bits, clear)
-DAC 366 | FID 56/57                                             (16 bits, clear)
-fields | XOR checksum 8 | stuffed bits, AES-128-ECB              (256 / 512 bits)
-```
-
-- **Cipher:** AES-128. The IDD has no IV field and names no mode, so ECB is
-  used (the later IDD v5.4 states ECB). The stuffing fills whole 128-bit
-  blocks, so no cipher padding is added.
-- **Checksum:** XOR of every byte from the DAC to the last field. A final
-  partial byte is right-aligned (IDD §5.4.4).
-- Static data comes from the contact: name, call sign, IMO number, ship type,
-  length and beam, and destination.
-
-**✉ Text…** on the AIS tab sends an **encrypted text message** (FID 55)
-once, from an encrypted contact using its key. It goes to the AIS outputs
-while transmitting. Broadcast uses message 8; addressed to an MMSI uses
-message 6. Text is upper-case AIS 6-bit characters, up to 137 characters;
-long messages go out as multi-part `!AIVDM` sentences.
-
-```
-broadcast: type 8 | repeat | MMSI | spare 2
-addressed: type 6 | repeat | MMSI | seq 2 | dest. MMSI 30 | retransmit 1 | spare 1
-           DAC 366 | FID 55                                          (clear)
-           source MMSI 30 | ACK 1 | segment 11 | length 8 | text 6n |
-           XOR checksum 8 | stuffed bits                       (AES, 128·k bits)
-```
-
-The ACK flag and segment number are "reserved for future use" in v1.0 and
-are sent as 0.
-
-**🔑 Keys…** on the AIS tab manages AES-128 keys (32 hex characters, or 16
-ASCII characters; *Generate key* makes a random one). Each contact uses its
-chosen key or the first enabled key. EAIS traffic carries no key ID: enter
-the same key on the ECDIS by hand. New configurations include a test key
-(`0123456789ABCDEF0123456789ABCDEF`). **Use test or training keys only,
-never operational keys.**
-
-Notes:
-
-- If no enabled, valid key is available, encrypted contacts aren't sent and
-  the AIS tab shows a warning. Keys that are 64 hex characters (AES-256)
-  are flagged as invalid.
-- Requires the `cryptography` package (OpenSSL-backed), included in the
-  built program.
-
-#### Emulated EAIS transponder
-
-A real EAIS ECDIS treats its AIS as an *EAIS transponder* and queries it
-about once a minute. The generator answers those queries like a configured
-transponder, through the connection each query came from. That endpoint
-needs **Send** ticked; if it isn't, the Monitor says so once.
-
-| ECDIS sends | Generator replies |
-|---|---|
-| `$--AIQ,ACA` | `$AIACA`: AIS channels A/B (default 2087/2088), no regional area, in use |
-| `$--AIQ,SSD` | `$AISSD`: own-ship call sign, name, antenna position (A/B/C/D) |
-| `$--AIQ,VSD` | `$AIVSD`: ship type, draught, persons on board, destination, ETA, nav status |
-| `$PUCG,STEDS,Q,…` | `$PUCG,STEDS,R,…`: transmit mode, message selection **1** (6/8), power-up mode, unit type, asset type |
-| `$PUCG,STEDS,S,…` | settings stored, then `$PUCG,STEDS,R,…` |
-| `$--SSD`, `$--VSD` | own-ship / voyage data stored (no reply) |
-| `!--BBM`, `!--ABM` (a message the ECDIS wants transmitted) | `$AIABK` once the last part arrives: type 3 "broadcast completed" for BBM, type 0 "received" for ABM. The message is decoded with the AIS keys and shown in the Monitor (tick **Parsed Fields**) |
-
-The ECDIS builds its own STEDS messages and hands them to the transponder
-in BBM/ABM. The user's ECDIS sends text as message 26, DAC 366, **FID 28**
-(not a published IDD number), laid out like v5.4 FID 17. It has a CRC-16
-inside the encryption (over the plaintext) and another after it (over
-DAC … ciphertext), both X.25 with the bytes swapped. The generator doesn't
-transmit these messages anywhere; it only acknowledges them.
-
-**📡 Transponder…** on the AIS tab sets these values, or turns the replies
-off. Message selection is always reported as 1, because messages 6/8 are the
-only EAIS format the generator sends. If the ECDIS asks for 0, the Monitor
-notes that it stays 1. Sentence formats: NMEA 0183 4.10 (ACA, SSD, VSD) and
-EAIS IDD v1.0 Annex 3 (`$PUCG,STEDS`).
-
-#### Source for the EAIS format
-
-U.S. Coast Guard C3CEN, *Encrypted Automatic Identification System (EAIS)
-Interface Design Description (IDD)*, **v1.0, 04 June 2014**. The copy used is
-in the
-[EPIC USCG FOIA production of 30 Oct 2015](https://archive.epic.org/foia/dhs/uscg/nais/EPIC-15-05-29-USCG-FOIA-20151030-Production-2.pdf).
-Page numbers are the IDD's own.
-
-| What | Where in the IDD v1.0 | Code |
-|---|---|---|
-| Message 8 overhead, DAC/FID in clear | Annex 1 §3.6.1, p.14 | `core/eais.py` (`msg8_bits`) |
-| Static data report, FID 57 | Annex 1 §3.6.2.1, pp.15–16 | `core/eais.py` (`static_bits`) |
-| Position report, FID 56 | Annex 1 §3.6.2.2, pp.17–19 | `core/eais.py` (`position_bits`) |
-| Message 6 overhead (addressed) | Annex 1 §3.4.1, p.10 | `core/eais.py` (`text_bits`) |
-| Text message, FID 55 | Annex 1 §3.4.2.2, p.12 | `core/eais.py` (`text_bits`), `ui/dialogs/eais_text_dialog.py` |
-| XOR checksum | Annex 1 §5.4.4, p.8 | `core/eais.py` (`xor8`) |
-| AES with a 128-bit key | Annex 1 §3.4–3.6 | `core/ais_crypto.py` |
-| Restricted-mode rates (15 s / 30 s / 6 min) | Annex 1 §4.3.3, p.6 | `core/ais_sim.py` |
-| `$PUCG,STEDS` sentence | Annex 3, p.40 | `core/transponder.py` |
+**Full details: [docs/EAIS.md](docs/EAIS.md)**. It covers ECDIS setup,
+bit-level message layouts, the emulated transponder, the ECDIS's own text
+format and sources.
 
 ### Close button and system tray
 
@@ -530,7 +433,8 @@ Sentences are generated with the **NMEA 0183 version 2.3** field layouts:
   parser that requires them may flag these sentences.
 - TTM uses the pre-3.0 layout (13 fields, without UTC time and acquisition
   type).
-- The AIS sentences VDM and VDO are passed through as you enter them.
+- AIS (`!AIVDM`) isn't on the Sentences tab: the Map tab's AIS panel
+  generates it from the simulated contacts.
 
 Receivers that expect version 3.x or 4.x accept the 2.3 layouts in
 practice, because the newer versions only add fields at the end. Very old 2.0/2.1

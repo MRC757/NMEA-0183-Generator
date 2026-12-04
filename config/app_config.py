@@ -35,6 +35,10 @@ def _build(cls, data: dict):
     return cls(**{k: v for k, v in data.items() if k in names})
 
 
+# Sentence types no longer in the library; dropped when a config is loaded
+REMOVED_SENTENCES = ("VDM", "VDO")
+
+
 @dataclass
 class ComPortConfig:
     port: str = "COM1"
@@ -91,6 +95,9 @@ class MonitorFilterConfig:
     show_parsed: bool = False
     show_errors: bool = True
     max_lines: int = 500
+    # Record to file: every sentence sent and received, with timestamps
+    record_to_file: bool = False      # on again at the next start if left on
+    record_folder: str = ""           # '' = Documents\NMEA Tool Logs
 
 
 @dataclass
@@ -158,6 +165,11 @@ class TransponderConfig:
     and takes SSD / VSD / $PUCG,STEDS,S settings sent to it.
     """
     enabled: bool = True              # reply to queries
+    # Own-ship reports (!AIVDO message 1 every second, message 5 every 6 min)
+    # to the AIS outputs; the ECDIS fills its AIS "Own Ship" page from them
+    send_own_ship: bool = True
+    mmsi: int = 999000000             # own-ship MMSI (contacts start at 999000001)
+    imo: int = 0                      # 0 = not available
     # Own-ship static data (SSD)
     name: str = "NMEA TOOL"
     callsign: str = ""
@@ -245,6 +257,10 @@ class AppConfig:
         config.sentences = [
             _build(NmeaSentenceConfig, s) for s in data.get("sentences", [])
         ]
+        # Manual VDM/VDO entries from older versions sent an empty "$GPVDM";
+        # AIS now comes only from the Map tab's AIS panel (!AIVDM)
+        config.sentences = [s for s in config.sentences
+                            if s.is_custom or s.sentence_id not in REMOVED_SENTENCES]
         mon = data.get("monitor", {})
         config.monitor = _build(MonitorFilterConfig, mon) if mon else MonitorFilterConfig()
         sim = data.get("ship_sim", {})

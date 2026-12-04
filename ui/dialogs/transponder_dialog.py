@@ -72,8 +72,21 @@ class TransponderDialog(QDialog):
         self._enabled.setChecked(c.enabled)
         lay.addWidget(self._enabled)
 
+        self._own = QCheckBox("Send own-ship reports (!AIVDO) to the AIS outputs")
+        self._own.setChecked(c.send_own_ship)
+        self._own.setToolTip(
+            "Message 1 (position, from the ship simulation or the GGA / RMC / GLL "
+            "position) every second, and message 5 (the static and voyage data "
+            "below) every 6 minutes and after changes. The ECDIS fills its AIS "
+            "Own Ship page from these.")
+        lay.addWidget(self._own)
+
         ssd = QGroupBox("Own-ship static data (SSD)")
         f = QFormLayout(ssd)
+        self._mmsi = _spin(0, 999999999, c.mmsi)
+        f.addRow("MMSI:", self._mmsi)
+        self._imo = _spin(0, 9999999, c.imo, special="Not available")
+        f.addRow("IMO number:", self._imo)
         self._name = QLineEdit(c.name)
         self._name.setMaxLength(20)
         f.addRow("Name:", self._name)
@@ -155,6 +168,8 @@ class TransponderDialog(QDialog):
     def result_config(self) -> TransponderConfig:
         c = self._cfg
         c.enabled = self._enabled.isChecked()
+        c.send_own_ship = self._own.isChecked()
+        c.mmsi, c.imo = self._mmsi.value(), self._imo.value()
         c.name = self._name.text().strip().upper()
         c.callsign = self._call.text().strip().upper()
         c.to_bow, c.to_stern = self._a.value(), self._b.value()

@@ -365,8 +365,8 @@ class AisTraffic:
         self.encryption_problem = ""           # updated whenever one is attempted
         return key.key_hex
 
-    def position_sentences(self, c: AisContact, second: int, running: bool = True,
-                           minute: Optional[int] = None) -> List[str]:
+    def position_sentences(self, c: AisContact, second: int,
+                           running: bool = True) -> List[str]:
         t = c.cfg
         # While the simulation is paused, contacts hold position and report 0 kn
         sog = t.sog if (running and t.status == STATUS_UNDERWAY) else 0.0
@@ -437,10 +437,9 @@ class AisTraffic:
             c.slow_since = now
         return eais_interval(sog, 0.0 if c.slow_since is None else now - c.slow_since)
 
-    def due_sentences(self, now: float, second: int, running: bool = True,
-                      minute: Optional[int] = None) -> List[str]:
-        """All sentences due at monotonic time `now` (seconds). second and
-        minute are the current UTC time (EAIS SITREPs carry both)."""
+    def due_sentences(self, now: float, second: int, running: bool = True) -> List[str]:
+        """All sentences due at monotonic time `now` (seconds). `second` is
+        the current UTC second (position reports carry it as a time stamp)."""
         out: List[str] = []
         for c in self.contacts:
             interval = self._interval(c, now, running)
@@ -452,7 +451,7 @@ class AisTraffic:
                 out += self.static_sentences(c)
                 c.next_static = now + STATIC_INTERVAL_S
             if now >= c.next_pos:
-                out += self.position_sentences(c, second, running, minute)
+                out += self.position_sentences(c, second, running)
                 c.next_pos = now + interval
             elif c.next_pos - now > interval:
                 c.next_pos = now + interval     # speed went up: report sooner

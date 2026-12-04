@@ -447,6 +447,7 @@ class MainWindow(QMainWindow):
             return False
         self._remember_geometry()
         self._engine.stop()
+        self._engine.recorder.stop()        # closes the recording file
         if self._tray_icon:
             self._tray_icon.hide()
         QApplication.quit()

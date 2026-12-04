@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QTextCharFormat, QColor, QFont, QTextCursor
 from PySide6.QtCore import Qt, QDateTime, QTimer
 from collections import deque
+import os
 
 from config.app_config import AppConfig
 
@@ -107,6 +108,37 @@ class MonitorTab(QWidget):
         filter_row.addWidget(self._save_btn)
 
         layout.addLayout(filter_row)
+
+        # ---- Record to file ----
+        rec_row = QHBoxLayout()
+        self._cb_record = QCheckBox("⏺ Record to file")
+        self._cb_record.setToolTip(
+            "Save everything sent and received (plus errors and parsed fields) "
+            "with UTC timestamps to a text file, whatever the filters above show. "
+            "Each recording is a new file in the folder. Left on, it starts "
+            "again the next time the program opens.")
+        rec_row.addWidget(self._cb_record)
+        self._rec_folder_btn = QPushButton("📁 Folder…")
+        self._rec_folder_btn.setToolTip("Choose where recordings are saved")
+        self._rec_folder_btn.clicked.connect(self._choose_record_folder)
+        rec_row.addWidget(self._rec_folder_btn)
+        self._rec_open_btn = QPushButton("Open Folder")
+        self._rec_open_btn.clicked.connect(self._open_record_folder)
+        rec_row.addWidget(self._rec_open_btn)
+        self._rec_status = QLabel()
+        self._rec_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rec_row.addWidget(self._rec_status, 1)
+        layout.addLayout(rec_row)
+        self._cb_record.toggled.connect(self._on_record_toggled)
+        self._engine.recording_changed.connect(self._update_record_status)
+        self._rec_timer = QTimer(self)
+        self._rec_timer.setInterval(1000)
+        self._rec_timer.timeout.connect(self._update_record_status)
+        self._rec_timer.start()
+        if self._config.monitor.record_to_file:
+            self._cb_record.setChecked(True)
+        else:
+            self._update_record_status()
 
         # Save filter settings back to config when changed
         self._cb_sent.toggled.connect(
@@ -255,6 +287,62 @@ class MonitorTab(QWidget):
         self._stats_sent.setText("Sent: 0")
         self._stats_recv.setText("Received: 0")
         self._stats_err.setText("Errors: 0")
+
+    # ---- Record to file -----------------------------------------------------
+
+    def record_folder(self) -> str:
+        folder = self._config.monitor.record_folder
+        if not folder:
+            from PySide6.QtCore import QStandardPaths
+            docs = QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.DocumentsLocation)
+            folder = os.path.join(docs, "NMEA Tool Logs")
+        return folder
+
+    def _on_record_toggled(self, on: bool) -> None:
+        self._config.monitor.record_to_file = on
+        if not on:
+            self._engine.stop_recording()
+            return
+        err = self._engine.start_recording(self.record_folder())
+        if err:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Record to File", err)
+            self._cb_record.setChecked(False)
+
+    def _choose_record_folder(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        folder = QFileDialog.getExistingDirectory(
+            self, "Folder for Recordings", self.record_folder())
+        if not folder:
+            return
+        self._config.monitor.record_folder = folder
+        if self._engine.recorder.active:          # continue in the new folder
+            self._on_record_toggled(True)
+        self._update_record_status()
+
+    def _open_record_folder(self) -> None:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        folder = self.record_folder()
+        os.makedirs(folder, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def _update_record_status(self) -> None:
+        rec = self._engine.recorder
+        if rec.active:
+            size = rec.size_bytes() or 0
+            self._rec_status.setText(
+                f"Recording to {rec.path}  ({size / 1048576:.1f} MB, {rec.lines:,} lines)")
+            self._rec_status.setStyleSheet(f"color: {COLOURS['error']};")
+        else:
+            if self._cb_record.isChecked():          # stopped by a write error
+                self._cb_record.blockSignals(True)
+                self._cb_record.setChecked(False)
+                self._cb_record.blockSignals(False)
+                self._config.monitor.record_to_file = False
+            self._rec_status.setText(f"Not recording. Folder: {self.record_folder()}")
+            self._rec_status.setStyleSheet("")
 
     def _save_log(self) -> None:
         from PySide6.QtWidgets import QFileDialog
